@@ -1,0 +1,76 @@
+{{- /* §7.2 serving certs + §3.4 ValidatingWebhookConfiguration in ONE file so
+genCA runs a single time per release: the Secret and the VWC's caBundle are
+therefore always a matching pair, updated atomically (any helm upgrade rotates
+both). The VWC lives in a ConfigMap applied by the post-install/post-upgrade
+hook Job — readiness-gated creation — and removed by the pre-delete
+hook so uninstall never leaves a dead Fail webhook fronting the group. */}}
+{{- if .Values.webhook.enabled }}
+{{- $name := include "weftplane-operator.fullname" . }}
+{{- $svc := printf "%s-webhook.%s.svc" $name .Release.Namespace }}
+{{- $vwcName := printf "%s-validation.agents.weftplane.io" $name }}
+{{- $ca := genCA (printf "%s-webhook-ca" $name) (int .Values.webhook.certValidityDays) }}
+{{- $cert := genSignedCert $svc nil (list $svc (printf "%s-webhook.%s.svc.cluster.local" $name .Release.Namespace)) (int .Values.webhook.certValidityDays) $ca }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}-webhook-cert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $cert.Cert | b64enc }}
+  tls.key: {{ $cert.Key | b64enc }}
+  ca.crt: {{ $ca.Cert | b64enc }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-webhook-vwc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade,pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  vwc.yaml: |
+    apiVersion: admissionregistration.k8s.io/v1
+    kind: ValidatingWebhookConfiguration
+    metadata:
+      name: {{ $vwcName }}
+      labels:
+        app.kubernetes.io/part-of: weftplane
+      annotations:
+        weftplane.io/webhook-owner: operator
+    webhooks:
+      - name: validation.agents.weftplane.io
+        failurePolicy: Fail
+        matchPolicy: Equivalent
+        sideEffects: None
+        admissionReviewVersions: ["v1"]
+        timeoutSeconds: 5
+        clientConfig:
+          service:
+            name: {{ $name }}-webhook
+            namespace: {{ .Release.Namespace }}
+            port: 443
+          caBundle: {{ $ca.Cert | b64enc }}
+        namespaceSelector:
+          matchExpressions:
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values:
+                - {{ .Values.webhook.namespaceExclude | quote }}
+                - {{ .Release.Namespace | quote }}
+        rules:
+          {{- range $resource := list "agentreleases" "agentdefinitions" "agentskills" "agentprompts" "mcpartifacts" "agentworkflows" "agentpolicies" "agentfleets" }}
+          - apiGroups: ["agents.weftplane.io"]
+            apiVersions: ["v1alpha1"]
+            operations: ["CREATE", "UPDATE"]
+            resources: ["{{ $resource }}"]
+            scope: Namespaced
+          {{- end }}
+{{- end }}

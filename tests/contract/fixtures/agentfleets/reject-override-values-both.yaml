@@ -1,0 +1,24 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentFleet
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: broken-fleet
+  namespace: ai-agents
+spec:
+  placement:
+    clusterSelector:
+      matchLabels:
+        region: eu-west
+    overrides:
+    - clusterName: cluster-a
+      values:
+        replicas:
+          secretKeyRef:
+            key: replicas
+            name: fleet-config
+          value: "3"
+  releaseRef:
+    name: sample-release
+status:
+  observedGeneration: 0

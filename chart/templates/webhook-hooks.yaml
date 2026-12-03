@@ -1,0 +1,141 @@
+{{- /* Hook machinery for readiness gating: the post-install/
+post-upgrade Job waits for the Deployment to report Available, then applies
+the VWC; the pre-delete Job removes it. The hook SA carries only
+validatingwebhookconfigurations verbs — nothing else. */}}
+{{- if .Values.webhook.enabled }}
+{{- $name := include "weftplane-operator.fullname" . }}
+{{- $vwcName := printf "%s-validation.agents.weftplane.io" $name }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-webhook-hook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade,pre-delete
+    helm.sh/hook-weight: "-6"
+    helm.sh/hook-delete-policy: before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-webhook-hook
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["get", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-webhook-hook
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-webhook-hook
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-webhook-hook
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-webhook-apply
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "-4"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-operator.selectorLabels" . | nindent 8 }}
+        weftplane.io/component: webhook-hook
+    spec:
+      serviceAccountName: {{ $name }}-webhook-hook
+      automountServiceAccountToken: true
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubectl
+          image: {{ .Values.webhook.kubectlImage }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              kubectl -n {{ .Release.Namespace }} wait --for=condition=Available deployment/{{ $name }} --timeout=300s
+              kubectl apply -f /vwc/vwc.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: vwc
+              mountPath: /vwc
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: vwc
+          configMap:
+            name: {{ $name }}-webhook-vwc
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-webhook-delete
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-4"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-operator.selectorLabels" . | nindent 8 }}
+        weftplane.io/component: webhook-hook
+    spec:
+      serviceAccountName: {{ $name }}-webhook-hook
+      restartPolicy: OnFailure
+      containers:
+        - name: kubectl
+          image: {{ .Values.webhook.kubectlImage }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - kubectl delete validatingwebhookconfiguration {{ $vwcName }} --ignore-not-found
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

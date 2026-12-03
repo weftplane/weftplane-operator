@@ -1,0 +1,54 @@
+{{- /* Default BYO Harness (api.kagent.dev/v1alpha3) for the kagent adapter:
+workload.image is the SAME digest-pinned runtime the custom-agent adapter uses,
+so one pin rotates across both adapters (fail-fast here mirrors the deployment
+check). env[] starts empty and every name is scanned for credential shapes — a
+secret-shaped literal is a chart-render-time refusal. workload.command is
+required non-empty by the pinned CRD's CEL rules for BYO harnesses. */}}
+{{- if .Values.adapters.kagent.enabled }}
+{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
+{{- if not (regexMatch $pin (.Values.adapters.customAgent.runtimeImage | toString)) }}
+{{- fail "adapters.customAgent.runtimeImage must be digest-pinned name@sha256:<64 hex> when the kagent adapter is enabled (the default Harness workload.image shares the pin)" }}
+{{- end }}
+{{- if not (gt (len .Values.adapters.kagent.harness.workloadCommand) 0) }}
+{{- fail "adapters.kagent.harness.workloadCommand must be a non-empty list (v1.0.1 Harness CEL: BYO harnesses must specify workload.command)" }}
+{{- end }}
+{{- $loc := .Values.adapters.kagent.harness.snapshotLocation | toString }}
+{{- if or (eq $loc "") (not (regexMatch "^\\S+$" $loc)) }}
+{{- fail "adapters.kagent.harness.snapshotLocation must be a non-empty location without whitespace" }}
+{{- end }}
+{{- range .Values.adapters.kagent.harness.env }}
+{{- if regexMatch "(?i)(secret|token|password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?key)" (toString .name) }}
+{{- fail (printf "adapters.kagent.harness.env entry %q is credential-shaped; credentials are never allowed, env entries must be non-secret literals" (toString .name)) }}
+{{- end }}
+{{- end }}
+{{- if not .Values.adapters.kagent.workerPool.enabled }}
+{{- fail "adapters.kagent.workerPool.enabled must be true when the kagent adapter is enabled: the Harness workerPoolRef points at the chart-provided WorkerPool" }}
+{{- end }}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata:
+  name: {{ .Values.adapters.kagent.harnessName | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+spec:
+  byo: {}
+  substrate:
+    workerPoolRef:
+      name: {{ .Values.adapters.kagent.workerPool.name | quote }}
+    snapshotPolicy:
+      location: {{ $loc | quote }}
+  workload:
+    image: {{ .Values.adapters.customAgent.runtimeImage | quote }}
+    command:
+      {{- toYaml .Values.adapters.kagent.harness.workloadCommand | nindent 6 }}
+    {{- with .Values.adapters.kagent.harness.workloadArgs }}
+    args:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- with .Values.adapters.kagent.harness.env }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

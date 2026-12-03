@@ -1,0 +1,35 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentSkill
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: broken-skill
+  namespace: ai-agents
+spec:
+  source:
+    inline:
+      examples:
+      - example-01
+      - example-02
+      - example-03
+      - example-04
+      - example-05
+      - example-06
+      - example-07
+      - example-08
+      - example-09
+      - example-10
+      - example-11
+      - example-12
+      - example-13
+      - example-14
+      - example-15
+      - example-16
+      - example-17
+      - example-18
+      - example-19
+      - example-20
+      - example-21
+      procedure: Review the change step by step.
+status:
+  observedGeneration: 0

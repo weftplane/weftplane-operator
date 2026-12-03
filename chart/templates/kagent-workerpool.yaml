@@ -1,0 +1,47 @@
+{{- /* Default WorkerPool (ate.dev/v1) for the kagent adapter, rendered in
+the release namespace. The Substrate control plane that reconciles it is a
+documented PREREQUISITE, not installed here. Shape mirrors
+kagent's own substrate-workerpool template: worker ServiceAccount named after
+the pool and referenced from spec.template, plus the placement labels kagent
+generates ActorTemplates from. SandboxConfig gvisor-default (class default,
+gVisor tarballs fetched by atelet) ships with the prerequisite — proven in the
+kind spike: the same workerImage digest ran READY on kind with gvisor-default
+resolved (2026-11-18). */}}
+{{- if and .Values.adapters.kagent.enabled .Values.adapters.kagent.workerPool.enabled }}
+{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
+{{- if not (regexMatch $pin (.Values.adapters.kagent.workerPool.workerImage | toString)) }}
+{{- fail "adapters.kagent.workerPool.workerImage must be digest-pinned name@sha256:<64 hex>" }}
+{{- end }}
+{{- $class := .Values.adapters.kagent.workerPool.sandboxClass | toString }}
+{{- if not (has $class (list "gvisor" "microvm")) }}
+{{- fail (printf "adapters.kagent.workerPool.sandboxClass must be gvisor or microvm, got %q" $class) }}
+{{- end }}
+{{- $configRef := .Values.adapters.kagent.workerPool.sandboxConfigRef | toString | default (ternary "microvm" "gvisor-default" (eq $class "microvm")) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.adapters.kagent.workerPool.name | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: {{ .Values.adapters.kagent.workerPool.name | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+    kagent.dev/worker-pool-name: {{ .Values.adapters.kagent.workerPool.name | quote }}
+    kagent.dev/worker-pool-namespace: {{ .Release.Namespace | quote }}
+spec:
+  replicas: {{ .Values.adapters.kagent.workerPool.replicas }}
+  workerImage: {{ .Values.adapters.kagent.workerPool.workerImage | quote }}
+  sandboxClasses:
+    - name: {{ $class | quote }}
+      configRef:
+        name: {{ $configRef | quote }}
+  template:
+    serviceAccountName: {{ .Values.adapters.kagent.workerPool.name | quote }}
+{{- end }}

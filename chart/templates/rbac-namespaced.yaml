@@ -1,0 +1,74 @@
+{{- /* Namespace-scoped RBAC. Rendered INSTEAD of the
+ClusterRole when watchNamespaces is set: one Role + RoleBinding per managed
+namespace (§7.1 rows 1-5, all namespaced), plus the leader-election lease
+verbs in the release namespace. The release namespace must be managed — the
+chart's Harness/WorkerPool and the operator's leases live there. */}}
+{{- if .Values.watchNamespaces }}
+{{- $name := include "weftplane-operator.fullname" . }}
+{{- $sa := include "weftplane-operator.serviceAccountName" . }}
+{{- if not (has .Release.Namespace .Values.watchNamespaces) }}
+{{- fail (printf "watchNamespaces must include the release namespace %q: the chart's Harness/WorkerPool and the operator's leader-election leases live there" .Release.Namespace) }}
+{{- end }}
+{{- range .Values.watchNamespaces }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (toString .)) }}
+{{- fail (printf "watchNamespaces entry %q is not a DNS label" (toString .)) }}
+{{- end }}
+{{- end }}
+{{- range .Values.watchNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "weftplane-operator.labels" $ | nindent 4 }}
+rules:
+{{- include "weftplane-operator.namespacedRules" $ | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "weftplane-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+# Leader election leases live in the release namespace (the operator's own).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-leases
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-leases
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-leases
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -1,0 +1,21 @@
+{{- /* Cluster-scoped mode only (watchNamespaces empty): a dangling
+ClusterRoleBinding whose roleRef points at a deliberately-unrendered
+ClusterRole is pre-authorized RBAC — roleRef is immutable, so the binding
+arms itself the moment any ClusterRole of that name exists. Namespaced mode
+renders per-namespace RoleBindings instead (rbac-namespaced.yaml). */}}
+{{- if not .Values.watchNamespaces }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-operator.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

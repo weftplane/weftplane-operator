@@ -1,0 +1,40 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentDefinition
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: sample-agent
+  namespace: ai-agents
+spec:
+  description: Fully populated agent definition
+  inputSchema:
+    type: object
+  instructions:
+    inline: You are a sample agent.
+  modelProfile:
+    baseUrl: https://gateway.internal/v1
+    model: claude-sonnet-4
+    parameters:
+      temperature: "0.2"
+    provider: Gateway
+  outputSchema:
+    type: object
+  prompts:
+  - ref:
+      digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+      name: release-notes-prompt
+  runtime:
+    adapter: kagent
+  skills:
+  - ref:
+      digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      name: code-review-skill
+  subAgents:
+  - name: helper-agent
+  tools:
+  - mcpRef:
+      name: mcp-filesystem
+    tools:
+    - read_file
+status:
+  observedGeneration: 0

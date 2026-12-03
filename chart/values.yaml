@@ -1,0 +1,189 @@
+image:
+  repository: ghcr.io/weftplane/weftplane-operator
+  tag: ""            # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+metrics:
+  bindAddress: ":8080"
+  # Port the metrics Service targets; the endpoint is authn/authz-protected (filters.WithAuthenticationAndAuthorization).
+  port: 8080
+
+healthProbe:
+  bindAddress: ":8081"
+
+# Adapters (§4.10, §5.3). Enabling custom-agent REQUIRES both images
+# digest-pinned as name@sha256:<64 hex> — the operator fail-fasts at startup
+# otherwise. kagent toggles the §7.1 split kagent ClusterRole and
+# renders the default WorkerPool + Harness the adapter points releases at.
+adapters:
+  customAgent:
+    enabled: false
+    pullerImage: ""
+    runtimeImage: ""
+  kagent:
+    enabled: false
+    # -- Harness (api.kagent.dev/v1alpha3) rendered in the release namespace and
+    # passed to the operator via --kagent-harness. BYO type; its
+    # workload.image is adapters.customAgent.runtimeImage — ONE runtime pin
+    # across adapters, rotated together.
+    harnessName: weftplane-default
+    # -- OpenAI-compatible endpoint of the weftplane Gateway, used when a
+    # release's ModelProfile declares provider: Gateway (§4.2: the Gateway
+    # holds provider keys). Such profiles render as
+    # ModelConfig{provider: OpenAI, openAI: {baseUrl: this value}}; EMPTY
+    # fail-closes any Gateway profile at render (§5.3 rule 1 — never silently
+    # map). Re-point at the Gateway service for platform installs.
+    gatewayEndpoint: ""
+    workerPool:
+      # -- WorkerPool (ate.dev/v1) rendered in the release namespace. The
+      # Substrate controller consuming it is a documented PREREQUISITE
+      # (kagent v1.0.1 `kagent install` or equivalent), NOT installed by this
+      # chart — a documented external prerequisite, not a chart component.
+      enabled: true
+      name: weftplane-workers
+      # -- Digest-pinned ateworker-gvisor INDEX digest (Substrate v1.0.0
+      # release). Required when enabled. gvisor workers need no KVM; microvm
+      # does.
+      workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor@sha256:ba3b63e1d307f7dc5e5191d586811c8736bd3f69ec6209f5f4ea061fed5ffeee
+      replicas: 1
+      # -- Sandbox family (gvisor | microvm); must match the workerImage flavor.
+      sandboxClass: gvisor
+      # -- Cluster-scoped SandboxConfig for the class. Empty uses Substrate's
+      # default (gvisor-default for gvisor, microvm for microvm).
+      sandboxConfigRef: ""
+    harness:
+      # -- Substrate snapshot storage location (snapshotPolicy.location);
+      # the default is the kagent-installed RustFS bucket, prefix-segregated.
+      snapshotLocation: s3://ate-snapshots/weftplane/
+      # -- BYO workload.command, REQUIRED non-empty by the v1.0.1 Harness CEL
+      # rules. Must be a valid command inside the runtime image; the runtime
+      # A2A contract applies at invocation, not compile.
+      workloadCommand: []
+      # -- Optional BYO workload.args override.
+      workloadArgs: []
+      # -- Literal runtime env for the Harness. Non-secret literals only,
+      # NEVER credential-shaped (a secret-shaped name fails the render);
+      # start empty and add nothing until a concrete need.
+      env: []
+
+# SandboxRun adoption (OQ-studio-02, design-studio.md §5). The sandbox lane
+# is cluster-scoped ONLY: the controller creates/deletes wp-sbx-* namespaces,
+# so enabling it with watchNamespaces set fails the render. The runtime image
+# is the ONE shared agent runtime pin (adapters.customAgent.runtimeImage).
+# gatewayEndpoint is the OpenAI-compatible weftplane Gateway endpoint the
+# sandbox agent's model/MCP egress presents the run lease against — the same
+# value as adapters.kagent.gatewayEndpoint for platform installs; EMPTY
+# fail-closes every sandbox at provision (§5.3 rule 1).
+sandbox:
+  enabled: false
+  gatewayEndpoint: ""
+
+# Registry hosts from which agent bundle pulls (§5.2) are allowed.
+# Empty means no host policy is configured. Each entry is a host or host:port
+# matched case-insensitively against ArtifactRef.repository; any other host
+# fails closed (HostNotAllowed) before any request is made. The same
+# allowlist bounds token realms: some registries serve the bearer-token
+# realm from a different host (Docker Hub's registry-1.docker.io uses
+# auth.docker.io), others keep it on the registry host (ghcr.io serves
+# ghcr.io/token), so allowlist the realm host too when it differs or the
+# token exchange fails closed (HostNotAllowed) with no request made.
+registry:
+  allowedHosts: []
+  # TLS trust for private-registry bundle pulls: name of a Secret (release
+  # namespace) whose PEM CA bundle is mounted at /etc/wp-ca/<caSecretKey> and
+  # advertised via SSL_CERT_FILE (Go's DefaultTransport honors it). Empty
+  # omits the mount — public-CA or plain-http setups. In-cluster apiserver
+  # calls are unaffected (client-go pins its own service-account CA).
+  # Infra trust material (public keys), not secret material — same
+  # posture class as the webhook serving-cert mount.
+  caSecret: ""
+  caSecretKey: ca.crt
+
+# Gate seam (§4.11): "gate" requires PolicyCompliant=True before
+# rendering; "none" only for standalone installs. Policy/Fleet CR status
+# belongs to Gate and Fleet either way.
+policy:
+  source: none  # gate | none
+
+# Namespace-scoped install. Empty (default) runs cluster-scoped:
+# ClusterRole + ClusterRoleBinding per §7.1.
+# When set, the operator watches ONLY these namespaces (namespaced cache via
+# --watch-namespaces) and the chart renders per-namespace Role + RoleBinding
+# instead of any ClusterRole. The release namespace MUST be included
+# (render-time fail): the chart's Harness/WorkerPool and the operator's
+# leader-election leases live there.
+watchNamespaces: []
+
+# §3.4 validating webhook. Disabled renders nothing webhook-related:
+# standalone installs run CEL-only schema validation plus the reconcile
+# backstops (§12). Full platform installs must enable it —
+# failurePolicy=Fail is binding (§3.4).
+webhook:
+  enabled: false
+  port: 9443
+  # Self-install deadlock avoidance (§3.4 rule 4): the release namespace is
+  # always excluded from the VWC namespaceSelector in addition to this value.
+  namespaceExclude: weftplane-system
+  certValidityDays: 365
+  # Post-install/post-upgrade hook applies the VWC only after the operator
+  # Deployment reports Available (readiness-gated creation, §7.2); the
+  # pre-delete hook removes it so uninstall never leaves a dead Fail webhook.
+  # Index digest for registry.k8s.io/kubectl:v1.37.2 (verified 2026-11-18).
+  kubectlImage: registry.k8s.io/kubectl@sha256:fe049faa65ae483ac200009a949a68fa4c9985daea12c9cb1195c9c7965301fc
+
+# §9.5 pre-upgrade CRD schema-diff gate (crddiff): a pre-upgrade hook diffs the
+# chart's pinned CRDs against the live cluster and REFUSES the upgrade when
+# fields are removed or re-typed — the operator must take the documented
+# migration path. Additive/unchanged schemas pass; populated
+# AgentWorkflow CRs are flagged as inert but present (§4.8), never a blocker.
+# The hook runs the release image (same /crddiff binary ships with the code
+# being upgraded). Not executed on first install — there is nothing to diff.
+crdUpgrade:
+  enabled: true
+
+# §7.5 default-deny for the operator pod. 0.0.0.0/0 is the permissive
+# development default; production installs should pin the real
+# apiserver/registry CIDRs.
+networkPolicy:
+  enabled: true
+  allowEgressCIDR: 0.0.0.0/0
+  apiserverIngressCIDR: 0.0.0.0/0
+  # Registry POD port allowed on egress: NetworkPolicies match POST-DNAT
+  # destinations, so a pull from a ClusterIP Service whose backing pods serve
+  # a non-443 port (weftplane-oci: 443 and 5000 both DNAT to pod :5000) is
+  # default-denied unless that pod port is allowed. 0 omits the rule — use it
+  # when the registry pods serve 443 directly. 5000 is the weftplane-registry
+  # chart's containerPort.
+  registryPodPort: 5000

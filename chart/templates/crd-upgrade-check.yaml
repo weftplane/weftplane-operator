@@ -1,0 +1,129 @@
+{{- /* §9.5 pre-upgrade schema-diff gate. CRDs carry helm.sh/resource-policy:
+keep, so the chart never applies them — this hook runs INSTEAD, before the new
+manifest lands: /crddiff (same image as the manager, so the check ships with
+the code being upgraded) diffs the chart's pinned CRDs against the LIVE cluster
+and REFUSES the upgrade when fields are removed or re-typed — an unsafe
+downgrade must take the documented migration-note path. Additive and
+unchanged schemas pass. It also flags populated AgentWorkflow CRs as inert but
+present (§4.8 — the future controller's workflow-ack requirement; never a
+blocker). Hook ordering is load-bearing: pre-upgrade hooks run BEFORE the
+manifest is applied, so the RBAC and CRD payload are hook resources too, with
+weights staging SA (-7) → RBAC (-6) → ConfigMap (-5) → Job (0). backoffLimit 0
++ restartPolicy Never: a refusal is not transient. The Job is deleted on
+success (hook-succeeded) and kept on refusal for inspection. */}}
+{{- if .Values.crdUpgrade.enabled }}
+{{- $name := include "weftplane-operator.fullname" . }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-crddiff-hook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-7"
+    helm.sh/hook-delete-policy: before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-crddiff-hook
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-6"
+    helm.sh/hook-delete-policy: before-hook-creation
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get"]
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentworkflows"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-crddiff-hook
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-6"
+    helm.sh/hook-delete-policy: before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-crddiff-hook
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-crddiff-hook
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-crddiff-crds
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+{{- range $path, $_ := .Files.Glob "crds/*.yaml" }}
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-crddiff
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-operator.selectorLabels" . | nindent 8 }}
+        weftplane.io/component: crddiff-hook
+    spec:
+      serviceAccountName: {{ $name }}-crddiff-hook
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: crddiff
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/crddiff"]
+          args: ["--crds-dir", "/crds"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: crds
+              mountPath: /crds
+              readOnly: true
+      volumes:
+        - name: crds
+          configMap:
+            name: {{ $name }}-crddiff-crds
+{{- end }}

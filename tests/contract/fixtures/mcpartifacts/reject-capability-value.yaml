@@ -1,0 +1,17 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: MCPArtifact
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: mcp-caps-bogus
+  namespace: ai-agents
+spec:
+  source:
+    stdio:
+      command:
+      - /usr/local/bin/mcp-filesystem
+  transport: stdio
+  capabilities:
+  - bogus
+status:
+  observedGeneration: 0

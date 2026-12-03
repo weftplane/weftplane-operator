@@ -1,0 +1,92 @@
+# Nightly kagent CRD drift guard (R1/R2 mitigation, plan P2): renders kagent
+# main's CRD chart and diffs it against the pinned main-shape copies in
+# testdata/kagent/main (re-pinned deliberately from kagent main @ dedcef2,
+# 2026-11-21, per issue #1 — B1 posture, never a bulk copy). The v1.0.1 copies
+# in testdata/kagent/v1.0.1 are the release-shape fixture the envtest boots and
+# stay until the dev cluster upgrades kagent. Non-blocking by design — this
+# workflow is scheduled, never push-gated; drift is signaled by a single open
+# GitHub issue carrying the diff, closed automatically by the first clean run
+# after it.
+name: drift
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  kagent-crd-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Render kagent main CRDs
+        run: |
+          git clone --depth 1 https://github.com/kagent-dev/kagent /tmp/kagent-main
+          # kagent main renamed helm/kagent-crds/Chart.yaml to Chart-template.yaml
+          # (${VERSION} is filled at release time); materialize a chart helm can
+          # load. Guarded so a restored literal Chart.yaml wins.
+          if [ ! -f /tmp/kagent-main/helm/kagent-crds/Chart.yaml ] && [ -f /tmp/kagent-main/helm/kagent-crds/Chart-template.yaml ]; then
+            sed 's/\${VERSION}/0.0.0-dev/' /tmp/kagent-main/helm/kagent-crds/Chart-template.yaml > /tmp/kagent-main/helm/kagent-crds/Chart.yaml
+          fi
+          helm template kagent-crds /tmp/kagent-main/helm/kagent-crds --namespace kagent > /tmp/kagent-main-crds.yaml
+          echo "rendered $(grep -c 'kind: CustomResourceDefinition' /tmp/kagent-main-crds.yaml) CRDs from kagent main"
+
+      - name: Diff pinned CRDs against main
+        run: |
+          python3 hack/crd_diff.py \
+            --pinned testdata/kagent/main \
+            --upstream /tmp/kagent-main-crds.yaml \
+            > /tmp/drift.txt
+          if [ -s /tmp/drift.txt ]; then
+            echo "DRIFT_DETECTED=true" >> "$GITHUB_ENV"
+            echo "::warning::kagent CRD drift detected against main"
+          else
+            echo "No drift: pinned main CRDs match kagent main."
+          fi
+
+      - name: Truncate drift body for the issue
+        if: env.DRIFT_DETECTED == 'true'
+        run: |
+          if [ "$(wc -c < /tmp/drift.txt)" -gt 60000 ]; then
+            head -c 60000 /tmp/drift.txt > /tmp/drift-trunc.txt
+            echo "" >> /tmp/drift-trunc.txt
+            echo "... (truncated; full diff in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> /tmp/drift-trunc.txt
+            mv /tmp/drift-trunc.txt /tmp/drift.txt
+          fi
+
+      - name: Close resolved drift issue
+        if: env.DRIFT_DETECTED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          n="$(gh issue list --state open --search 'kagent CRD drift in:title' --json number --jq '.[0].number' || true)"
+          if [ -n "$n" ]; then
+            gh issue close "$n" --comment "Resolved: the $(date -u +%F) nightly run found no drift between the pinned main CRDs and kagent main."
+          fi
+
+      - name: File or update drift issue
+        if: env.DRIFT_DETECTED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "Nightly CRD-diff found drift between \`testdata/kagent/main\` and kagent \`main\` (run $(date -u +%F), [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}))."
+            echo
+            echo "Re-pin deliberately (B1 posture) — apply the delta and record the upstream SHA, never a bulk copy. testdata/kagent/v1.0.1 stays the release-shape fixture the envtest boots."
+            echo
+            echo '```diff'
+            cat /tmp/drift.txt
+            echo '```'
+          } > /tmp/body.md
+          n="$(gh issue list --state open --search 'kagent CRD drift in:title' --json number --jq '.[0].number' || true)"
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body-file /tmp/body.md
+          else
+            gh issue create --title "kagent CRD drift detected against main" --body-file /tmp/body.md
+          fi

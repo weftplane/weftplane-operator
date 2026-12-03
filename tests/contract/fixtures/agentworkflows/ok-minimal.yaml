@@ -1,0 +1,22 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentWorkflow
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: sample-workflow
+  namespace: ai-agents
+spec:
+  steps:
+  - agentRef:
+      name: writer-agent
+    name: generate
+  - agentRef:
+      name: reviewer-agent
+    dependsOn:
+    - generate
+    name: review
+    retry:
+      backoff: fixed
+      maxAttempts: 3
+  timeout: 10m
+status: {}

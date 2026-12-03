@@ -1,0 +1,18 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentSkill
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: code-review-skill
+  namespace: ai-agents
+spec:
+  description: Review code changes
+  requiredTools:
+  - mcp-filesystem
+  source:
+    artifact:
+      digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+      path: skills/review.md
+      repository: registry.internal/weft/skills
+status:
+  observedGeneration: 0

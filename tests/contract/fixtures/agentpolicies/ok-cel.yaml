@@ -1,0 +1,24 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentPolicy
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: deny-unpinned
+  namespace: ai-agents
+spec:
+  enforcement:
+    mode: hard
+  rules:
+  - action: deny
+    cel:
+      expression: has(object.spec.artifact.digest)
+    id: deny-unpinned
+    message: artifact must be pinned by digest
+    type: cel
+  scope:
+    kinds:
+    - publish
+    workspaces:
+    - platform
+status:
+  observedGeneration: 0

@@ -1,0 +1,151 @@
+{{- if .Values.adapters.customAgent.enabled }}
+{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
+{{- if not (regexMatch $pin (.Values.adapters.customAgent.pullerImage | toString)) }}
+{{- fail "adapters.customAgent.pullerImage must be digest-pinned name@sha256:<64 hex>" }}
+{{- end }}
+{{- if not (regexMatch $pin (.Values.adapters.customAgent.runtimeImage | toString)) }}
+{{- fail "adapters.customAgent.runtimeImage must be digest-pinned name@sha256:<64 hex>" }}
+{{- end }}
+{{- end }}
+{{- if .Values.sandbox.enabled }}
+{{- if .Values.watchNamespaces }}
+{{- fail "sandbox.enabled requires cluster-scoped mode (watchNamespaces must be empty): the sandbox controller creates and deletes wp-sbx-* namespaces" }}
+{{- end }}
+{{- if not (regexMatch "^\\S+@sha256:[a-f0-9]{64}$" (.Values.adapters.customAgent.runtimeImage | toString)) }}
+{{- fail "sandbox.enabled requires adapters.customAgent.runtimeImage to be a digest-pinned name@sha256:<64 hex> (the ONE shared agent runtime pin)" }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+    control-plane: controller-manager
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-operator.selectorLabels" . | nindent 6 }}
+      control-plane: controller-manager
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-operator.selectorLabels" . | nindent 8 }}
+        control-plane: controller-manager
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "weftplane-operator.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --leader-elect
+            - --metrics-bind-address=:{{ .Values.metrics.port }}
+            - --health-probe-bind-address={{ .Values.healthProbe.bindAddress }}
+            {{- if eq .Values.policy.source "gate" }}
+            - --policy-gate
+            {{- end }}
+            {{- /* Collected once: two --adapters flags would collide (last
+            wins), so every enabled adapter joins one comma-separated value. */}}
+            {{- $adapters := list }}
+            {{- if .Values.adapters.customAgent.enabled }}
+            {{- $adapters = append $adapters "custom-agent" }}
+            {{- end }}
+            {{- if .Values.adapters.kagent.enabled }}
+            {{- $adapters = append $adapters "kagent" }}
+            {{- end }}
+            {{- if gt (len $adapters) 0 }}
+            - --adapters={{ join "," $adapters }}
+            {{- end }}
+            {{- if .Values.adapters.customAgent.enabled }}
+            - --custom-agent-puller-image={{ .Values.adapters.customAgent.pullerImage }}
+            - --custom-agent-runtime-image={{ .Values.adapters.customAgent.runtimeImage }}
+            {{- end }}
+            {{- if .Values.adapters.kagent.enabled }}
+            {{- if eq (toString .Values.adapters.kagent.harnessName) "" }}
+            {{- fail "adapters.kagent.harnessName must be a non-empty Harness name" }}
+            {{- end }}
+            - --kagent-harness={{ .Values.adapters.kagent.harnessName }}
+            {{- with .Values.adapters.kagent.gatewayEndpoint }}
+            - --kagent-gateway-endpoint={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.sandbox.enabled }}
+            - --sandbox-enabled
+            {{- with .Values.sandbox.gatewayEndpoint }}
+            - --sandbox-gateway-endpoint={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.registry.allowedHosts }}
+            - --registry-allowed-hosts={{ join "," . }}
+            {{- end }}
+            {{- with .Values.watchNamespaces }}
+            - --watch-namespaces={{ join "," . }}
+            {{- end }}
+            {{- if .Values.webhook.enabled }}
+            - --webhooks
+            - --webhook-cert-dir=/etc/webhook/certs
+            {{- end }}
+          {{- if .Values.registry.caSecret }}
+          {{- if eq (toString .Values.registry.caSecretKey) "" }}
+          {{- fail "registry.caSecretKey must be non-empty when registry.caSecret is set" }}
+          {{- end }}
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/wp-ca/{{ .Values.registry.caSecretKey }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.webhook.enabled }}
+            - name: webhook-cert
+              mountPath: /etc/webhook/certs
+              readOnly: true
+            {{- end }}
+            {{- if .Values.registry.caSecret }}
+            - name: registry-ca
+              mountPath: /etc/wp-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.webhook.enabled }}
+        # The serving-cert Secret is infra TLS per §7.2, not secret
+        # material (secrets: none, §7.1, still holds — no user Secret is
+        # ever read or mounted).
+        - name: webhook-cert
+          secret:
+            secretName: {{ include "weftplane-operator.fullname" . }}-webhook-cert
+        {{- end }}
+        {{- if .Values.registry.caSecret }}
+        # Registry CA: infra TLS trust (public key material), same posture —
+        # not secret material, no user Secret read or mounted.
+        - name: registry-ca
+          secret:
+            secretName: {{ .Values.registry.caSecret }}
+        {{- end }}

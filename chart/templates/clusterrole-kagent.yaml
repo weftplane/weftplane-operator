@@ -1,0 +1,31 @@
+{{- /* §7.1 row 5: kagent group is a SPLIT ClusterRole, chart-gated to
+adapter-enabled installs. Cluster-scoped mode only — the namespace-scoped
+mode folds the
+kagent rules into the per-namespace Roles when watchNamespaces is set. */}}
+{{- if and .Values.adapters.kagent.enabled (not .Values.watchNamespaces) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}-kagent
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["api.kagent.dev"]
+    resources: ["agents", "agenttemplates", "modelconfigs", "remotemcpservers", "harnesses", "egresspolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}-kagent
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-operator.fullname" . }}-kagent
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

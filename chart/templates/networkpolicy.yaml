@@ -1,0 +1,63 @@
+{{- /* §7.5 default-deny for the operator pod with explicit allows:
+kube-apiserver/registry egress (443, plus 9443 for the Gateway lease
+contract, plus the registry POD port for post-DNAT matching), cluster DNS,
+webhook ingress from kube-apiserver only, and metrics/probe ingress for the
+scrape and kubelet. CIDRs are values — pin them per cluster in production. */}}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weftplane-operator.selectorLabels" . | nindent 6 }}
+      control-plane: controller-manager
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    {{- if .Values.webhook.enabled }}
+    - from:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.apiserverIngressCIDR }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.webhook.port }}
+    {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.metrics.port }}
+        - protocol: TCP
+          port: {{ .Values.healthProbe.bindAddress | trimPrefix ":" | int }}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.allowEgressCIDR }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443
+        - protocol: TCP
+          port: 9443
+        {{- if gt (int .Values.networkPolicy.registryPodPort) 0 }}
+        {{- /* Policies match POST-DNAT: a ClusterIP svc pull surfaces the
+        backing pod's port, not 443 — see values.yaml registryPodPort. */}}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.registryPodPort }}
+        {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

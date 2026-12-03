@@ -1,0 +1,16 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentPrompt
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: release-notes-prompt
+  namespace: ai-agents
+spec:
+  description: Release notes prompt
+  source:
+    artifact:
+      digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+      path: prompts/release.md
+      repository: registry.internal/weft/prompts
+status:
+  observedGeneration: 0

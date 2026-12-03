@@ -1,0 +1,18 @@
+{{- /* §9.2: HA (>=2 replicas, PDB minAvailable 1) is the recommended posture
+whenever webhooks are enabled — failurePolicy=Fail couples CR writes to
+operator availability. */}}
+{{- if and .Values.webhook.enabled (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "weftplane-operator.selectorLabels" . | nindent 6 }}
+      control-plane: controller-manager
+{{- end }}

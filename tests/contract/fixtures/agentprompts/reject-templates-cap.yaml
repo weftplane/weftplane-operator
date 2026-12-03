@@ -1,0 +1,55 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentPrompt
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: broken-prompt
+  namespace: ai-agents
+spec:
+  source:
+    inline:
+      templates:
+      - name: template-01
+        template: Text for template-01.
+      - name: template-02
+        template: Text for template-02.
+      - name: template-03
+        template: Text for template-03.
+      - name: template-04
+        template: Text for template-04.
+      - name: template-05
+        template: Text for template-05.
+      - name: template-06
+        template: Text for template-06.
+      - name: template-07
+        template: Text for template-07.
+      - name: template-08
+        template: Text for template-08.
+      - name: template-09
+        template: Text for template-09.
+      - name: template-10
+        template: Text for template-10.
+      - name: template-11
+        template: Text for template-11.
+      - name: template-12
+        template: Text for template-12.
+      - name: template-13
+        template: Text for template-13.
+      - name: template-14
+        template: Text for template-14.
+      - name: template-15
+        template: Text for template-15.
+      - name: template-16
+        template: Text for template-16.
+      - name: template-17
+        template: Text for template-17.
+      - name: template-18
+        template: Text for template-18.
+      - name: template-19
+        template: Text for template-19.
+      - name: template-20
+        template: Text for template-20.
+      - name: template-21
+        template: Text for template-21.
+status:
+  observedGeneration: 0

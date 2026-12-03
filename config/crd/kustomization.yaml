@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - bases/agents.weftplane.io_agentreleases.yaml
+  - bases/agents.weftplane.io_agentdefinitions.yaml
+  - bases/agents.weftplane.io_mcpartifacts.yaml
+  - bases/agents.weftplane.io_agentskills.yaml
+  - bases/agents.weftplane.io_agentprompts.yaml
+  - bases/agents.weftplane.io_agentpolicies.yaml
+  - bases/agents.weftplane.io_agentfleets.yaml
+  - bases/agents.weftplane.io_agentworkflows.yaml
+  - bases/agents.weftplane.io_sandboxruns.yaml

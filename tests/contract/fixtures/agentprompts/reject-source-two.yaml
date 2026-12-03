@@ -1,0 +1,18 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentPrompt
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: broken-prompt
+  namespace: ai-agents
+spec:
+  source:
+    artifact:
+      digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+      repository: registry.internal/weft/prompts
+    inline:
+      templates:
+      - name: system
+        template: You are a release notes writer.
+status:
+  observedGeneration: 0

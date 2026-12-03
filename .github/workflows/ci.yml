@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-lint:
+    # Push only: PR checkouts are merge commits, which can never match.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Lint latest commit (subject + DCO)
+        run: |
+          fail=0
+          subject="$(git log -1 --pretty=%s)"
+          echo "Latest commit subject: ${subject}"
+          printf '%s' "${subject}" | grep -Eq '^(feat|fix|docs|chore|refactor|test|ci|build|perf|revert)(\(.+\))?(!)?: .+' || {
+            echo "::error::Commit subject does not follow Conventional Commits: '<type>(<scope>)?!: <subject>'"
+            fail=1
+          }
+          printf '%s' "$(git log -1 --pretty=%b)" | grep -q '^Signed-off-by: ' || {
+            echo "::error::Latest commit is missing a DCO sign-off (git commit -s)"
+            fail=1
+          }
+          exit $fail
+
+  dco:
+    # PR check path: every non-merge commit in the PR must carry a
+    # Signed-off-by trailer, verified from git history (pattern from weftplane/weftplane).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check DCO sign-offs
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          fail=0
+          for c in $(git log --no-merges --pretty=%H "origin/$BASE_REF..HEAD"); do
+            git show -s --format=%b "$c" | grep -q '^Signed-off-by: ' || {
+              echo "::error::Commit ${c} is missing a DCO sign-off (git commit -s)"
+              fail=1
+            }
+          done
+          exit $fail
+
+  go-build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The chart render tests (internal/chartrender) exec `helm template`;
+      # without helm they skip, which would vacate the M-B3-1 guard there.
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+
+  envtest:
+    # Integration tests against a real kube-apiserver; the tagged build keeps
+    # them out of the default `go test ./...` run (no KUBEBUILDER_ASSETS there).
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install envtest binaries
+        run: |
+          mkdir -p "$HOME/.envtest"
+          go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.0 --bin-dir "$HOME/.envtest" -p path > "$HOME/.envtest/assets-path"
+      - name: Integration tests
+        run: KUBEBUILDER_ASSETS="$(cat "$HOME/.envtest/assets-path")" go test -tags envtest ./internal/controller/... -count=1

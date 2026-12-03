@@ -1,0 +1,19 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: MCPArtifact
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: mcp-caps
+  namespace: ai-agents
+spec:
+  capabilities:
+  - tools
+  - resources
+  source:
+    image:
+      digest: sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+      port: 8080
+      repository: registry.internal/weft/mcp-filesystem
+  transport: streamable-http
+status:
+  observedGeneration: 0

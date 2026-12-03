@@ -1,0 +1,94 @@
+{{- /*
+ClusterRole for the manager, mirroring design-operator.md §7.1 rows 1-4 and
+the event/lease rules. Bound cluster-wide by the ClusterRoleBinding. Rendered
+only in cluster-scoped mode (watchNamespaces empty) — the namespace-scoped
+mode renders per-namespace Roles instead.
+*/}}
+{{- if not .Values.watchNamespaces }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-operator.fullname" . }}
+  labels:
+    {{- include "weftplane-operator.labels" . | nindent 4 }}
+rules:
+  # §7.1 row 1: reconcile + finalizer + status (patch on /status).
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentreleases", "mcpartifacts"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentreleases/status", "mcpartifacts/status"]
+    verbs: ["get", "update", "patch"]
+  # §7.1 row 2: reconcile status only; update needed for finalizer-less
+  # object status writes.
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentdefinitions", "agentskills", "agentprompts"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentdefinitions/status", "agentskills/status", "agentprompts/status"]
+    verbs: ["get", "update", "patch"]
+  # §7.1 row 3: referential reads; no writes (Gate/Fleet own status).
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentpolicies", "agentfleets", "agentworkflows"]
+    verbs: ["get", "list", "watch"]
+  # §7.1 row 4: custom-agent + MCP rendering (SSA + cleanup).
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+  # Leader election records events in the core group (the manager's
+  # EventRecorder); events.k8s.io alone leaves forbidden-event log noise.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  # F-op-2: the validating webhook resolves spec.runtime.serviceAccountName
+  # (metadata only — SA existence check, §3.4 "no secret material").
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get"]
+  # secrets: none — the Operator never reads Secrets (design-operator.md §7.1),
+  # with ONE sanctioned exception (§4.12): when the sandbox lane is enabled,
+  # the controller copies the §5.3 lease/ingest Secrets from the CR namespace
+  # into wp-sbx-* namespaces (SSA; content never logged).
+  {{- if .Values.sandbox.enabled }}
+  # §4.12 SandboxRun (design-studio.md §5): reconcile + status.
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["sandboxruns"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["sandboxruns/status"]
+    verbs: ["get", "update", "patch"]
+  # §5.7: the definition CR the materializer applies into wp-sbx-<runId>
+  # (SSA — patch rides create; sandbox-gated like the block above).
+  - apiGroups: ["agents.weftplane.io"]
+    resources: ["agentdefinitions"]
+    verbs: ["create", "patch"]
+  # §5.6/§5.7: namespace create/delete (provision + TTL + orphan sweep) and
+  # the quota/limitrange/netpol children (SSA).
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["resourcequotas", "limitranges"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # §5.3: the lease/ingest Secret copies (see the exception note above).
+  # Every child write — including the first create — rides SSA, which is
+  # a PATCH request, so patch is load-bearing here (create covers the
+  # apply-create path). No delete: namespace teardown GCs the copies; the
+  # controller never deletes a Secret directly.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  {{- end }}
+{{- end }}
