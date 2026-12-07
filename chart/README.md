@@ -1,20 +1,24 @@
 # weftplane-operator chart
 
-Helm chart for the Weftplane Operator: the `agents.weftplane.io` CRDs, the controllers, the validating webhook (opt-in), and the runtime-adapter toggles. See the [repo README](../README.md) and [`docs/design-operator.md`](../docs/design-operator.md).
+Helm chart for the Weftplane Operator: the `agents.weftplane.io` CRDs (9 kinds, including `SandboxRun` — see `crds/`), the controllers, the validating webhook (opt-in), and the runtime-adapter toggles. See the [repo README](../README.md) and [`docs/design-operator.md`](../docs/design-operator.md).
 
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.1 --namespace weftplane-system --create-namespace
 ```
 
 ## Values
 
 See [`values.yaml`](values.yaml). Key knobs:
 
-- `adapters.kagent.enabled` / `adapters.customAgent.enabled` — runtime adapters. The kagent adapter renders a default WorkerPool + Harness that releases point at; the custom-agent adapter requires both its images digest-pinned.
-- `webhook.enabled` — validating admission webhook (`failurePolicy: Fail`). Disabled installs run CEL-only schema validation plus the reconcile backstops; full platform installs should enable it.
+- `adapters.kagent.enabled` / `adapters.customAgent.enabled` — runtime adapters. **Both default to `false`: a fresh install renders no adapter, so every release fails `AdapterMissing` until an adapter is enabled.** Enabling custom-agent requires both its images digest-pinned (`name@sha256:<64 hex>` — the operator fail-fasts at startup otherwise). Enabling the kagent adapter requires: `adapters.customAgent.runtimeImage` digest-pinned (the default Harness `workload.image` shares that one runtime pin), `adapters.kagent.harness.workloadCommand` a non-empty list, and `adapters.kagent.harness.snapshotLocation` a non-empty location without whitespace — each is a chart-render-time refusal otherwise.
+- `sandbox.enabled` — the SandboxRun controller. **Fail-fast pairing (chart-render-time):** `sandbox.enabled: true` requires `watchNamespaces` to be empty (cluster-scoped mode — the sandbox controller creates and deletes `wp-sbx-*` namespaces) and requires `adapters.customAgent.runtimeImage` to be digest-pinned **even when the custom-agent adapter itself is disabled** (the sandbox agent shares that ONE runtime pin). `sandbox.gatewayEndpoint` empty fail-closes every sandbox at provision.
+- `webhook.enabled` — validating admission webhook (`failurePolicy: Fail`). Disabled installs run CEL-only schema validation plus the reconcile backstops; full platform installs should enable it. Related knobs: `webhook.port` (9443), `webhook.namespaceExclude` (release namespace is always excluded in addition), `webhook.certValidityDays`.
 - `policy.source` — `gate` requires `PolicyCompliant=True` before rendering; `none` for standalone installs.
 - `registry.allowedHosts` / `registry.caSecret` — bundle-pull host allowlist (any other host fails closed) and TLS trust for private registries.
 - `watchNamespaces` — namespace-scoped install with per-namespace RBAC; empty runs cluster-scoped.
+- `metrics.bindAddress` / `metrics.port` — metrics listener bind address (default `:8080`) and the port the metrics Service targets (authn/authz-protected endpoint).
+- `crdUpgrade.enabled` — §9.5 pre-upgrade CRD schema-diff gate: refuses the upgrade when fields are removed or re-typed (not executed on first install).
+- `networkPolicy.*` — §7.5 default-deny for the operator pod; `0.0.0.0/0` defaults are the permissive development posture — pin `apiserverIngressCIDR`/`allowEgressCIDR` (and the registry pod port) per cluster in production.
 - `image.repository`, `replicaCount`, `resources`, `healthProbe.bindAddress`.

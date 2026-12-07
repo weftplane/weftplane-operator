@@ -1,9 +1,6 @@
 # Weftplane Operator — Design
 
-| Field | Value |
-|---|---|
-| Status | Current — v1.0.0 |
-| Scope | CRD schemas (`agents.weftplane.io/v1alpha1`), controllers, runtime-adapter interface (kagent + custom-agent), webhooks, standalone deployment |
+> Design record for weftplane-operator. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-core.md](https://github.com/weftplane/weftplane-core/blob/main/docs/design-core.md), [design-registry.md](https://github.com/weftplane/weftplane-registry/blob/main/docs/design-registry.md), [design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md), [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md), [design-gateway.md](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md), [design-lens.md](https://github.com/weftplane/weftplane-lens/blob/main/docs/design.md), [design-cli.md](https://github.com/weftplane/weftplane-cli/blob/main/docs/design-cli.md).
 
 ---
 
@@ -11,7 +8,7 @@
 
 The Operator (`weftplane-operator` repo) is the **schema and reconciliation core** of Weftplane's Kubernetes-native surface. It owns three things:
 
-1. **The CRD schemas** — all 8 custom resources in API group `agents.weftplane.io`, version `v1alpha1`. This document is their single source of truth; Core, CLI, Console, Gate, and GitOps users consume these schemas but never redefine them.
+1. **The CRD schemas** — all 9 custom resources in API group `agents.weftplane.io`, version `v1alpha1`. This document is their single source of truth; Core, CLI, Console, Gate, and GitOps users consume these schemas but never redefine them.
 2. **The controllers** — reconcile `AgentRelease`, `AgentDefinition`, `MCPArtifact`, `AgentSkill`, and `AgentPrompt` into runtime resources (kagent CRs or plain Kubernetes workloads).
 3. **The runtime-adapter interface** (§5.2) — the Go seam that makes kagent replaceable: `kagent` is the first adapter, a `custom-agent` (plain Deployment) adapter is the fallback, and new runtimes slot in without CRD schema changes.
 
@@ -32,7 +29,7 @@ Standalone installability is a binding requirement: `helm install weftplane-oper
 
 | Goal |
 |---|
-| Publish complete, structural, CEL-validated `v1alpha1` schemas for all 8 kinds; every artifact reference allows digest pinning (§5.4). |
+| Publish complete, structural, CEL-validated `v1alpha1` schemas for all 9 kinds; every artifact reference allows digest pinning (§5.4). |
 | Reconcile CR → runtime resources with p95 < 5 s (deploy reconcile latency), measured warm-cache. |
 | Runtime-agnostic rendering via a compiled-in adapter registry (§5.2); adapters are pure functions where possible. |
 | Fail-closed validation: Operator webhooks `failurePolicy: Fail` (§3.4); CEL rules reject secret-shaped fields (§7.4); no mutating webhook in v1alpha1. |
@@ -159,7 +156,7 @@ All kinds: group `agents.weftplane.io`, version `v1alpha1`, **namespaced**, stru
 | `agents.weftplane.io/fleet-revision` | Monotonic per-cluster revision stamped by Fleet/Weft Agent (§5.6). |
 | `agents.weftplane.io/digest-set` | Digest-set of rendered children (§5.5) — written to status, not to the spec. |
 
-**Status conditions** — `metav1.Condition` list; `observedGeneration` set on every status write. Condition *types* are drawn from a fixed platform-wide vocabulary: `Ready`, `Verified`, `PolicyCompliant`, `Placed`, plus per-kind extras. The per-kind condition **matrix** (which conditions exist on which kind, and who sets them) is §4.11 — the vocabulary is applied per-kind, not blindly to all 8.
+**Status conditions** — `metav1.Condition` list; `observedGeneration` set on every status write. Condition *types* are drawn from a fixed platform-wide vocabulary: `Ready`, `Verified`, `PolicyCompliant`, `Placed`, plus per-kind extras. The per-kind condition **matrix** (which conditions exist on which kind, and who sets them) is §4.11 — the vocabulary is applied per-kind, not blindly to all 9.
 
 ### 4.1 `AgentDefinition` (plural `agentdefinitions`)
 
@@ -560,7 +557,7 @@ result:  {
 
 ### 5.1 What the schema contract covers
 
-The contract is the 8 CRD schemas of §4 **plus** the annotations/condition conventions (§4.0), the CEL rule set, and the digest-pinning semantics (§5.4). Consumers: Core (writes CRs), CLI (renders/applies), Console (reads status), Gate (validates + writes conditions), GitOps users (hand-authored CRs), Fleet (renders per-cluster manifests). The adapter interface (§5.2) is a *code* contract internal to the Operator repo (a `v1alpha1` interface, changes allowed until `v1beta1`), published for adapter authors.
+The contract is the 9 CRD schemas of §4 (incl. §4.12) **plus** the annotations/condition conventions (§4.0), the CEL rule set, and the digest-pinning semantics (§5.4). Consumers: Core (writes CRs), CLI (renders/applies), Console (reads status), Gate (validates + writes conditions), GitOps users (hand-authored CRs), Fleet (renders per-cluster manifests). The adapter interface (§5.2) is a *code* contract internal to the Operator repo (a `v1alpha1` interface, changes allowed until `v1beta1`), published for adapter authors.
 
 ### 5.2 Runtime-adapter interface
 

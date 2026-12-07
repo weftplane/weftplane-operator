@@ -6,7 +6,7 @@ Part of the Weftplane platform.
 
 ## What it does
 
-- **8-kind CRD set** (`AgentRelease`, `AgentDefinition`, `MCPArtifact`, `AgentSkill`, `AgentPrompt`, `AgentPolicy`, `AgentFleet`, `AgentWorkflow`) with structural schemas, CEL validation, and digest-pinned artifact references.
+- **9-kind CRD set** (`AgentRelease`, `AgentDefinition`, `MCPArtifact`, `AgentSkill`, `AgentPrompt`, `AgentPolicy`, `AgentFleet`, `AgentWorkflow`, `SandboxRun`) with structural schemas, CEL validation, and digest-pinned artifact references.
 - **Controllers** that reconcile releases and MCP artifacts into runtime resources via server-side apply, with finalizer-based drain, condition-based status, and digest-set verification of rendered output.
 - **Runtime adapters**: `kagent` (renders kagent `Agent`/`ModelConfig`/`RemoteMCPServer`) and `custom-agent` (plain `Deployment` + `Service` + `ConfigMap`), selected per release via `spec.runtime.adapter`.
 - **Validating admission webhook** (opt-in) for referential checks, plus a policy-gated render path that waits on `PolicyCompliant` when the platform Gate is installed.
@@ -20,7 +20,7 @@ Part of the Weftplane platform.
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.1 --namespace weftplane-system --create-namespace
 ```
 
 See the [chart README](chart/README.md) for values and adapter configuration.

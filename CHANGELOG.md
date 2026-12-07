@@ -1,6 +1,19 @@
-# weftplane-operator — v1.0.0
+# weftplane-operator — Changelog
 
-Kubernetes operator: 8-kind CRD set, kagent adapter, admission webhook.
+Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the component's
+image and chart from current source.
+
+- Adds the `SandboxRun` CRD (`agents.weftplane.io_sandboxruns.yaml`) —
+  the chart now ships a 9-kind CRD set (§4.12 of the design).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-operator --version
+1.0.1` (image tag `v1.0.1`).
+
+## v1.0.0
 
 ## Added
 
