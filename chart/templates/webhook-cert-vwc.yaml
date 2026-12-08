@@ -1,8 +1,11 @@
 {{- /* §7.2 serving certs + §3.4 ValidatingWebhookConfiguration in ONE file so
-genCA runs a single time per release: the Secret and the VWC's caBundle are
-therefore always a matching pair, updated atomically (any helm upgrade rotates
-both — controller-runtime's certwatcher reloads the leaf from the mounted
-Secret — and a rollback restores the stored pair).
+the Secret and the VWC's caBundle are always a matching pair. The CA pair is
+generated ONCE (fresh install) and REUSED on every later render via lookup of
+the release's cert Secret — an upgrade must NOT rotate the CA, or the
+apiserver would hold the new caBundle while the pod still serves the old leaf
+(admission broken until certwatcher reloads). Rotation is therefore explicit:
+delete the <name>-webhook-cert Secret, then upgrade/apply — the next render
+mints a fresh pair atomically. A rollback restores the stored pair.
 
 1.0.2: the VWC ships as a REGULAR chart resource. The 1.0.1 post-install hook
 Job ran /bin/sh on a distroless kubectl image and could never start (wedging
@@ -25,21 +28,36 @@ modes. */}}
 {{- $name := include "weftplane-operator.fullname" . }}
 {{- $svc := printf "%s-webhook.%s.svc" $name .Release.Namespace }}
 {{- $vwcName := printf "%s-validation.agents.weftplane.io" $name }}
+{{- $certSecretName := printf "%s-webhook-cert" $name }}
+{{- $prev := lookup "v1" "Secret" .Release.Namespace $certSecretName }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $caCrt := "" }}
+{{- if and $prev $prev.data (index $prev.data "tls.crt") (index $prev.data "tls.key") (index $prev.data "ca.crt") }}
+{{- /* Reuse the stored pair (values are already base64): no CA rotation on upgrade. */}}
+{{- $tlsCrt = index $prev.data "tls.crt" }}
+{{- $tlsKey = index $prev.data "tls.key" }}
+{{- $caCrt = index $prev.data "ca.crt" }}
+{{- else }}
 {{- $ca := genCA (printf "%s-webhook-ca" $name) (int .Values.webhook.certValidityDays) }}
 {{- $cert := genSignedCert $svc nil (list $svc (printf "%s-webhook.%s.svc.cluster.local" $name .Release.Namespace)) (int .Values.webhook.certValidityDays) $ca }}
+{{- $tlsCrt = $cert.Cert | b64enc }}
+{{- $tlsKey = $cert.Key | b64enc }}
+{{- $caCrt = $ca.Cert | b64enc }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ $name }}-webhook-cert
+  name: {{ $certSecretName }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "weftplane-operator.labels" . | nindent 4 }}
 type: kubernetes.io/tls
 data:
-  tls.crt: {{ $cert.Cert | b64enc }}
-  tls.key: {{ $cert.Key | b64enc }}
-  ca.crt: {{ $ca.Cert | b64enc }}
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+  ca.crt: {{ $caCrt }}
 ---
 {{- /* The 9 CRDs → served-path mapping. The operator registers a validator
 for 8 kinds (internal/webhook/webhook.go Register: release, definition,
@@ -109,7 +127,7 @@ webhooks:
         namespace: {{ $.Release.Namespace }}
         port: 443
         path: /validate-agents-weftplane-io-v1alpha1-{{ $r.singular }}
-      caBundle: {{ $ca.Cert | b64enc }}
+      caBundle: {{ $caCrt }}
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name

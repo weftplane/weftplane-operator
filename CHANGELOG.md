@@ -11,9 +11,23 @@ Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
   for the 8 validated kinds — release, definition, skill, prompt, mcpartifact,
   workflow, plus pass-through policy + fleet; `SandboxRun` registers no
   validator and gets no rule). `helm install` alone yields working admission;
-  `helm upgrade`/`rollback` keep the caBundle/serving-cert pair matched
-  (same-render generation, controller-runtime certwatcher reload), and
   `helm uninstall` removes the VWC with the release.
+- The webhook CA pair is generated once on first install and **reused on every
+  later upgrade** (looked up from the `<release>-webhook-cert` Secret), so an
+  upgrade never rotates the caBundle out from under a running pod. To rotate
+  deliberately: delete the Secret, then upgrade — the next render mints a
+  fresh pair atomically (certwatcher reloads the leaf from the mounted
+  Secret).
+- **Upgrading from a wedged 1.0.1 release:** the 1.0.1 pre-delete hook Job can
+  never succeed, so a plain `helm uninstall` of the old release blocks on it.
+  Use `helm uninstall --no-hooks` (or delete the leftover hook Job first)
+  before/instead of uninstalling; `helm upgrade` to 1.0.2 proceeds normally
+  and any orphaned 1.0.1 hook ServiceAccount/ClusterRole/Binding/Job/ConfigMap
+  can be deleted manually afterward (they are not release-managed by 1.0.2).
+- Known gap (pre-existing in 1.0.1, unchanged here): the VWC matches bare
+  resources only, so `*/status` subresource writes bypass the webhook. This
+  becomes reachable hardening once the webhook serves status validation;
+  tracked for a future release.
 - Removed the 1.0.1 post-install/post-upgrade hook Job: it ran `/bin/sh` on a
   distroless `registry.k8s.io/kubectl` image and could never start, wedging
   the release as `failed`. The hook's ConfigMap VWC also carried a pathless
