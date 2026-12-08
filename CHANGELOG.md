@@ -2,6 +2,32 @@
 
 Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
 
+## v1.0.2 (2026-12-09) (chart only; image stays `v1.0.1`)
+
+### Fixed
+
+- The validating webhook now ships as a **regular chart resource** with one
+  webhook entry per served path (`/validate-agents-weftplane-io-v1alpha1-<kind>`
+  for the 8 validated kinds — release, definition, skill, prompt, mcpartifact,
+  workflow, plus pass-through policy + fleet; `SandboxRun` registers no
+  validator and gets no rule). `helm install` alone yields working admission;
+  `helm upgrade`/`rollback` keep the caBundle/serving-cert pair matched
+  (same-render generation, controller-runtime certwatcher reload), and
+  `helm uninstall` removes the VWC with the release.
+- Removed the 1.0.1 post-install/post-upgrade hook Job: it ran `/bin/sh` on a
+  distroless `registry.k8s.io/kubectl` image and could never start, wedging
+  the release as `failed`. The hook's ConfigMap VWC also carried a pathless
+  `clientConfig`, which 404s every admission call under
+  `failurePolicy: Fail`. The hook ServiceAccount/ClusterRole/ClusterRoleBinding
+  and the pre-delete hook Job are gone with it; `webhook.kubectlImage` is no
+  longer consumed (setting it is harmless but inert).
+- The VWC mapping is derived from the shipped CRDs at render time: every
+  served kind must have its `chart/crds/` file, every shipped CRD must be
+  classified served-or-unserved (a new CRD fails the render until mapped),
+  and each rule's `scope` is read from the CRD itself. New value
+  `webhook.failurePolicy` (default `Fail`); chart version 1.0.2, `appVersion`
+  unchanged — the chart-only fix runs against the existing `v1.0.1` image.
+
 ## v1.0.1 (2026-12-05)
 
 Re-cut from the consolidated post-GA main; republishes the component's

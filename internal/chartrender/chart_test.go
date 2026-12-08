@@ -184,3 +184,75 @@ func TestChartRegistryEgressAndCA(t *testing.T) {
 		t.Fatalf("caSecret without caSecretKey must fail at render time:\n%s", out)
 	}
 }
+
+// TestChartWebhookResource pins the 1.0.2 install-hardening fix: with
+// webhook.enabled the VWC ships as a REGULAR chart resource — one webhook
+// entry per served path (8; SandboxRun registers no validator and must get
+// no rule), each carrying a same-render caBundle and the values-driven
+// failurePolicy — and NO hook machinery (the 1.0.1 post-install Job ran
+// /bin/sh on a distroless kubectl image and could never start, wedging the
+// release as `failed`; its ConfigMap VWC was pathless and 404'd every
+// admission call under failurePolicy=Fail).
+func TestChartWebhookResource(t *testing.T) {
+	out := renderRaw(t, "--set", "webhook.enabled=true")
+
+	if !strings.Contains(out, "kind: ValidatingWebhookConfiguration") {
+		t.Fatal("webhook.enabled=true must render a ValidatingWebhookConfiguration as a regular chart resource")
+	}
+	for _, residue := range []string{"webhook-apply", "webhook-hook", "webhook-vwc", "kubectlImage"} {
+		if strings.Contains(out, residue) {
+			t.Fatalf("webhook hook machinery residue %q must be gone", residue)
+		}
+	}
+
+	const pathPrefix = "path: /validate-agents-weftplane-io-v1alpha1-"
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(line), pathPrefix); ok {
+			paths = append(paths, p)
+		}
+	}
+	want := map[string]bool{
+		"agentdefinition": false, "agentfleet": false, "agentpolicy": false,
+		"agentprompt": false, "agentrelease": false, "agentskill": false,
+		"agentworkflow": false, "mcpartifact": false,
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("want exactly 8 served webhook paths, got %d: %v", len(paths), paths)
+	}
+	for _, p := range paths {
+		if _, ok := want[p]; !ok {
+			t.Fatalf("unserved path /validate-agents-weftplane-io-v1alpha1/%s in the VWC (a rule for an unserved path 404s every matched write under failurePolicy=Fail)", p)
+		}
+		want[p] = true
+	}
+	for p, seen := range want {
+		if !seen {
+			t.Fatalf("missing served webhook path for kind %s", p)
+		}
+	}
+	if got := strings.Count(out, "failurePolicy: Fail"); got != 8 {
+		t.Fatalf("want 8 failurePolicy: Fail entries, got %d", got)
+	}
+	if got := strings.Count(out, "caBundle: "); got != 8 {
+		t.Fatalf("want 8 caBundle entries (one per webhook), got %d", got)
+	}
+	if ig := renderRaw(t, "--set", "webhook.enabled=true", "--set", "webhook.failurePolicy=Ignore"); strings.Count(ig, "failurePolicy: Ignore") != 8 {
+		t.Fatal("webhook.failurePolicy=Ignore must render 8 failurePolicy: Ignore entries")
+	}
+
+	// Helm installs Secret → Service → Deployment → VWC (the VWC is an
+	// unknown kind to helm's sorter and lands last), and the chart's own
+	// install performs no agents.weftplane.io write (Harness/WorkerPool are
+	// api.kagent.dev/ate.dev; the release namespace is excluded from the
+	// namespaceSelector) — so the VWC landing last cannot wedge the install.
+	di := strings.Index(out, "kind: Deployment")
+	vi := strings.Index(out, "kind: ValidatingWebhookConfiguration")
+	if vi < di {
+		t.Fatal("the VWC must render after the Deployment (helm install order)")
+	}
+
+	if def := render(t); len(find(def, "ValidatingWebhookConfiguration")) != 0 {
+		t.Fatal("webhook disabled (default) must render no ValidatingWebhookConfiguration")
+	}
+}

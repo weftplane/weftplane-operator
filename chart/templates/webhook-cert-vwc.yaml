@@ -1,9 +1,26 @@
 {{- /* §7.2 serving certs + §3.4 ValidatingWebhookConfiguration in ONE file so
 genCA runs a single time per release: the Secret and the VWC's caBundle are
 therefore always a matching pair, updated atomically (any helm upgrade rotates
-both). The VWC lives in a ConfigMap applied by the post-install/post-upgrade
-hook Job — readiness-gated creation — and removed by the pre-delete
-hook so uninstall never leaves a dead Fail webhook fronting the group. */}}
+both — controller-runtime's certwatcher reloads the leaf from the mounted
+Secret — and a rollback restores the stored pair).
+
+1.0.2: the VWC ships as a REGULAR chart resource. The 1.0.1 post-install hook
+Job ran /bin/sh on a distroless kubectl image and could never start (wedging
+the release as `failed`), and the VWC it applied carried a pathless
+clientConfig that 404'd every admission call. No hook machinery remains:
+`helm install` creates the VWC with the release and `helm uninstall` deletes
+it with the release. Install cannot self-wedge: the release namespace is
+always excluded from the namespaceSelector (§3.4 rule 4), no chart resource
+performs an agents.weftplane.io write during install (Harness/WorkerPool are
+api.kagent.dev/ate.dev and adapter-gated; the operator's boot path creates no
+agent CRs), and the apiserver retries webhook calls on transient connection
+errors, absorbing the pod-startup window.
+
+The mapping below is DERIVED from the CRDs this chart ships and guarded at
+render time: every served resource must have its CRD file in chart/crds/,
+every shipped CRD must be classified (served or unserved), and each rule's
+scope is read from the CRD itself. See the guard comments for the failure
+modes. */}}
 {{- if .Values.webhook.enabled }}
 {{- $name := include "weftplane-operator.fullname" . }}
 {{- $svc := printf "%s-webhook.%s.svc" $name .Release.Namespace }}
@@ -24,53 +41,87 @@ data:
   tls.key: {{ $cert.Key | b64enc }}
   ca.crt: {{ $ca.Cert | b64enc }}
 ---
-apiVersion: v1
-kind: ConfigMap
+{{- /* The 9 CRDs → served-path mapping. The operator registers a validator
+for 8 kinds (internal/webhook/webhook.go Register: release, definition,
+skill, prompt, mcpartifact, workflow, plus pass-through policy + fleet);
+controller-runtime serves each at /validate-agents-weftplane-io-v1alpha1-<singular>.
+SandboxRun has NO registered validator — a rule for it would target an
+unserved path and, with failurePolicy=Fail, reject EVERY sandboxrun write
+(the exact 1.0.1 defect class), so it is classified unserved. Adding a 10th
+CRD without extending one of these two lists fails the render.
+Source of truth for "served": internal/webhook/webhook.go Register(). */}}
+{{- $served := list
+      (dict "plural" "agentreleases"    "singular" "agentrelease")
+      (dict "plural" "agentdefinitions" "singular" "agentdefinition")
+      (dict "plural" "agentskills"      "singular" "agentskill")
+      (dict "plural" "agentprompts"     "singular" "agentprompt")
+      (dict "plural" "mcpartifacts"     "singular" "mcpartifact")
+      (dict "plural" "agentworkflows"   "singular" "agentworkflow")
+      (dict "plural" "agentpolicies"    "singular" "agentpolicy")
+      (dict "plural" "agentfleets"      "singular" "agentfleet") }}
+{{- $unserved := list (dict "plural" "sandboxruns" "singular" "sandboxrun") }}
+{{- /* Guard 1: every shipped CRD file must be classified above. */}}
+{{- $accounted := dict }}
+{{- range $r := concat $served $unserved }}
+{{- $_ := set $accounted $r.plural true }}
+{{- end }}
+{{- range $path, $_ := $.Files.Glob "crds/*.yaml" }}
+{{- $crdPlural := base $path | trimSuffix ".yaml" | splitList "_" | last }}
+{{- if not (hasKey $accounted $crdPlural) }}
+{{- fail (printf "webhook mapping gap: chart ships CRD %q but it is in neither webhook-cert-vwc.yaml's served nor unserved list" $crdPlural) }}
+{{- end }}
+{{- end }}
+{{- /* Guard 2: the rule scope is read from the CRD itself, so a future
+Cluster-scoped CRD follows automatically and a malformed/missing CRD file
+fails the render instead of silently shipping a wrong rule. */}}
+{{- $failurePolicy := .Values.webhook.failurePolicy | default "Fail" }}
+{{- if not (has $failurePolicy (list "Fail" "Ignore")) }}
+{{- fail (printf "webhook.failurePolicy must be Fail or Ignore, got %q" $failurePolicy) }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
 metadata:
-  name: {{ $name }}-webhook-vwc
-  namespace: {{ .Release.Namespace }}
+  name: {{ $vwcName }}
   labels:
     {{- include "weftplane-operator.labels" . | nindent 4 }}
   annotations:
-    helm.sh/hook: post-install,post-upgrade,pre-delete
-    helm.sh/hook-weight: "-5"
-    helm.sh/hook-delete-policy: before-hook-creation
-data:
-  vwc.yaml: |
-    apiVersion: admissionregistration.k8s.io/v1
-    kind: ValidatingWebhookConfiguration
-    metadata:
-      name: {{ $vwcName }}
-      labels:
-        app.kubernetes.io/part-of: weftplane
-      annotations:
-        weftplane.io/webhook-owner: operator
-    webhooks:
-      - name: validation.agents.weftplane.io
-        failurePolicy: Fail
-        matchPolicy: Equivalent
-        sideEffects: None
-        admissionReviewVersions: ["v1"]
-        timeoutSeconds: 5
-        clientConfig:
-          service:
-            name: {{ $name }}-webhook
-            namespace: {{ .Release.Namespace }}
-            port: 443
-          caBundle: {{ $ca.Cert | b64enc }}
-        namespaceSelector:
-          matchExpressions:
-            - key: kubernetes.io/metadata.name
-              operator: NotIn
-              values:
-                - {{ .Values.webhook.namespaceExclude | quote }}
-                - {{ .Release.Namespace | quote }}
-        rules:
-          {{- range $resource := list "agentreleases" "agentdefinitions" "agentskills" "agentprompts" "mcpartifacts" "agentworkflows" "agentpolicies" "agentfleets" }}
-          - apiGroups: ["agents.weftplane.io"]
-            apiVersions: ["v1alpha1"]
-            operations: ["CREATE", "UPDATE"]
-            resources: ["{{ $resource }}"]
-            scope: Namespaced
-          {{- end }}
+    weftplane.io/webhook-owner: operator
+webhooks:
+  {{- range $r := $served }}
+  {{- $crdRaw := $.Files.Get (printf "crds/agents.weftplane.io_%s.yaml" $r.plural) }}
+  {{- if not $crdRaw }}
+  {{- fail (printf "webhook rule for %q has no matching chart CRD file crds/agents.weftplane.io_%s.yaml" $r.plural $r.plural) }}
+  {{- end }}
+  {{- $crd := fromYaml ($crdRaw | trimPrefix "---\n") }}
+  {{- $crdScope := $crd.spec.scope }}
+  {{- if not $crdScope }}
+  {{- fail (printf "cannot derive spec.scope from crds/agents.weftplane.io_%s.yaml" $r.plural) }}
+  {{- end }}
+  - name: validation.{{ $r.singular }}.agents.weftplane.io
+    failurePolicy: {{ $failurePolicy }}
+    matchPolicy: Equivalent
+    sideEffects: None
+    admissionReviewVersions: ["v1"]
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: {{ $name }}-webhook
+        namespace: {{ $.Release.Namespace }}
+        port: 443
+        path: /validate-agents-weftplane-io-v1alpha1-{{ $r.singular }}
+      caBundle: {{ $ca.Cert | b64enc }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - {{ $.Values.webhook.namespaceExclude | quote }}
+            - {{ $.Release.Namespace | quote }}
+    rules:
+      - apiGroups: ["agents.weftplane.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["{{ $r.plural }}"]
+        scope: {{ $crdScope }}
+  {{- end }}
 {{- end }}

@@ -153,15 +153,16 @@ watchNamespaces: []
 webhook:
   enabled: false
   port: 9443
+  # Admission failurePolicy for the ValidatingWebhookConfiguration (rendered
+  # as a regular chart resource since 1.0.2 — no hook). Fail is the binding
+  # §3.4 posture; Ignore weakens admission to best-effort.
+  failurePolicy: Fail
   # Self-install deadlock avoidance (§3.4 rule 4): the release namespace is
   # always excluded from the VWC namespaceSelector in addition to this value.
   namespaceExclude: weftplane-system
   certValidityDays: 365
-  # Post-install/post-upgrade hook applies the VWC only after the operator
-  # Deployment reports Available (readiness-gated creation, §7.2); the
-  # pre-delete hook removes it so uninstall never leaves a dead Fail webhook.
-  # Index digest for registry.k8s.io/kubectl:v1.37.2 (verified 2026-11-18).
-  kubectlImage: registry.k8s.io/kubectl@sha256:fe049faa65ae483ac200009a949a68fa4c9985daea12c9cb1195c9c7965301fc
+  # (1.0.1's webhook.kubectlImage is gone with the hook Job that consumed it;
+  # setting it is harmless but does nothing.)
 
 # §9.5 pre-upgrade CRD schema-diff gate (crddiff): a pre-upgrade hook diffs the
 # chart's pinned CRDs against the live cluster and REFUSES the upgrade when
