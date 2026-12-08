@@ -2,7 +2,7 @@
 
 Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
 
-## v1.0.2 (2026-12-09) (chart only; image stays `v1.0.1`)
+## v1.0.2 (2026-12-09) (chart only — no image code change)
 
 ### Fixed
 
@@ -39,8 +39,11 @@ Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
   served kind must have its `chart/crds/` file, every shipped CRD must be
   classified served-or-unserved (a new CRD fails the render until mapped),
   and each rule's `scope` is read from the CRD itself. New value
-  `webhook.failurePolicy` (default `Fail`); chart version 1.0.2, `appVersion`
-  unchanged — the chart-only fix runs against the existing `v1.0.1` image.
+  `webhook.failurePolicy` (default `Fail`); chart version 1.0.2. `Chart.yaml`'s
+  `appVersion` is unchanged — the fix is chart-only against the same image code
+  (the release tag also builds a `v1.0.2` image from this same source, and the
+  published chart stamps `appVersion` from the tag, so the chart's default
+  image tag resolves to that identical build).
 
 ## v1.0.1 (2026-12-05)
 
