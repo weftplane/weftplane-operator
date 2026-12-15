@@ -2,6 +2,33 @@
 
 Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
 
+## v1.0.3 (2026-12-16)
+
+### Added
+
+- **`bundle-puller` image.** The custom-agent adapter's init container is
+  now a published multi-arch image (`ghcr.io/weftplane/bundle-puller`,
+  `v1.0.3` + `latest`), built from `cmd/bundle-puller` by a dedicated
+  release job alongside the operator and agent-runtime images. Previously
+  the adapter required an externally built puller, so
+  `adapters.customAgent.enabled` could not be satisfied from the project's
+  own artifacts.
+- The puller is hardened for untrusted registry content: every manifest,
+  config blob and layer is verified against its sha256 pin; blobs stream to
+  a temp file under the bundle mount (no layer held in memory); manifests,
+  configs, layers and extracted output are size-capped; tar extraction
+  refuses absolute paths, `..` escapes, symlinks, hardlinks and device
+  nodes; a multi-arch index resolves to the pod's architecture. It runs as
+  distroless non-root with a read-only root filesystem, and all scratch
+  space lives under the writable `/bundle` emptyDir.
+- Unit tests cover digest validation, containment, tar refusal semantics,
+  gzip/plain/raw layer extraction, multi-arch resolution, and an
+  end-to-end pull against an in-memory registry (including a corrupt-layer
+  refusal).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-operator --version
+1.0.3` (image tag `v1.0.3`; puller tag `v1.0.3`).
+
 ## v1.0.2 (2026-12-09) (chart only — no image code change)
 
 ### Fixed

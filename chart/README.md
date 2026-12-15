@@ -5,7 +5,7 @@ Helm chart for the Weftplane Operator: the `agents.weftplane.io` CRDs (9 kinds, 
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.2 --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.3 --namespace weftplane-system --create-namespace
 ```
 
 ## Values
