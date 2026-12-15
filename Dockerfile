@@ -13,7 +13,20 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o crddiff ./cmd/crddiff && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -ldflags="-s -w" -o agent-runtime ./cmd/agent-runtime
+    go build -ldflags="-s -w" -o agent-runtime ./cmd/agent-runtime && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -ldflags="-s -w" -o bundle-puller ./cmd/bundle-puller
+
+# Bundle-puller image: the custom-agent adapter's init container. It fetches
+# the digest-pinned artifact layers into the shared /bundle emptyDir, so the
+# runtime never reaches the registry itself. Distroless non-root; all
+# scratch space lives under the writable bundle mount (read-only rootfs).
+# gcr.io/distroless/static:nonroot multi-arch index digest
+FROM gcr.io/distroless/static:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931 AS bundle-puller
+WORKDIR /
+COPY --from=builder /workspace/bundle-puller .
+USER 65532:65532
+ENTRYPOINT ["/bundle-puller"]
 
 # Agent-runtime image (design-operator.md §5.8): the A2A-contract runtime,
 # distroless non-root (UID 65532), serving A2A on 8080. Same pinned base as
