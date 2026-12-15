@@ -110,7 +110,20 @@ func main() {
 		scheme = "http"
 	}
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{
+		Timeout: 120 * time.Second,
+		// The registry is in-cluster and trusted to serve blobs, not to
+		// redirect the puller at arbitrary hosts.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("cross-host redirect %s -> %s refused", via[0].URL.Host, req.URL.Host)
+			}
+			return nil
+		},
+	}
 	for _, e := range entries {
 		if err := pullOne(client, scheme, registry, e, *destRoot); err != nil {
 			log.Fatalf("pull %s@%s: %v", e.Repository, e.Digest, err)
@@ -123,6 +136,13 @@ func pullOne(client *http.Client, scheme, registry string, e pullEntry, destRoot
 	_, repoPath, ok := strings.Cut(e.Repository, "/")
 	if !ok || repoPath == "" {
 		return fmt.Errorf("repository %q must be <host>/<path>", e.Repository)
+	}
+	// The repository is caller-supplied config, but the path must still be
+	// a plain registry path: dot segments would traverse the /v2/ API.
+	for _, seg := range strings.Split(repoPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("repository %q has an invalid path segment %q", e.Repository, seg)
+		}
 	}
 	if err := checkDigest(e.Digest); err != nil {
 		return fmt.Errorf("entry digest: %w", err)

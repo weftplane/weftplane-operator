@@ -218,6 +218,15 @@ func TestPullOneVerifiesAndExtracts(t *testing.T) {
 	}
 }
 
+func TestPullOneRejectsDotSegments(t *testing.T) {
+	entry := pullEntry{Repository: "ghcr.io/acme/../etc", Digest: digestOf([]byte("m")), Dest: "bundle"}
+	client := &http.Client{Timeout: time.Second}
+	err := pullOne(client, "http", "127.0.0.1:1", entry, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "invalid path segment") {
+		t.Fatalf("dot segment err = %v", err)
+	}
+}
+
 func TestPullOneRejectsCorruptLayer(t *testing.T) {
 	repoPath := "acme/agents/sre"
 	layerBody := []byte("not the pinned bytes")
