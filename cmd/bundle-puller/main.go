@@ -382,8 +382,12 @@ func extractLayer(destDir string, l layer, blobPath string) error {
 		return err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, io.LimitReader(r, maxExtractedBytes)); err != nil {
+	written, err := io.Copy(out, io.LimitReader(r, maxExtractedBytes+1))
+	if err != nil {
 		return err
+	}
+	if written > maxExtractedBytes {
+		return fmt.Errorf("layer expands beyond %d bytes", maxExtractedBytes)
 	}
 	return nil
 }
@@ -423,6 +427,12 @@ func extractTar(destDir string, r io.Reader) error {
 				return err
 			}
 		case tar.TypeReg:
+			if hdr.Size < 0 || hdr.Size > maxEntryBytes {
+				return fmt.Errorf("entry %q size %d exceeds cap %d", hdr.Name, hdr.Size, maxEntryBytes)
+			}
+			if total+hdr.Size > maxExtractedBytes {
+				return fmt.Errorf("layer expands beyond %d bytes", maxExtractedBytes)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
@@ -430,7 +440,7 @@ func extractTar(destDir string, r io.Reader) error {
 			if err != nil {
 				return err
 			}
-			n, err := io.Copy(f, io.LimitReader(tr, maxEntryBytes))
+			n, err := io.Copy(f, tr)
 			closeErr := f.Close()
 			if err != nil {
 				return err
