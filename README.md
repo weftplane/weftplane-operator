@@ -6,10 +6,13 @@ Part of the Weftplane platform.
 
 ## What it does
 
-- **9-kind CRD set** (`AgentRelease`, `AgentDefinition`, `MCPArtifact`, `AgentSkill`, `AgentPrompt`, `AgentPolicy`, `AgentFleet`, `AgentWorkflow`, `SandboxRun`) with structural schemas, CEL validation, and digest-pinned artifact references.
-- **Controllers** that reconcile releases and MCP artifacts into runtime resources via server-side apply, with finalizer-based drain, condition-based status, and digest-set verification of rendered output.
-- **Runtime adapters**: `kagent` (renders kagent `Agent`/`ModelConfig`/`RemoteMCPServer`) and `custom-agent` (plain `Deployment` + `Service` + `ConfigMap`), selected per release via `spec.runtime.adapter`.
-- **Validating admission webhook** (opt-in) for referential checks, plus a policy-gated render path that waits on `PolicyCompliant` when the platform Gate is installed.
+- **9-kind CRD set** (`AgentRelease`, `AgentDefinition`, `MCPArtifact`, `AgentSkill`, `AgentPrompt`, `AgentPolicy`, `AgentFleet`, `AgentWorkflow`, `SandboxRun`) with structural schemas, CEL validation, and digest-pinned artifact references. `AgentPolicy` and `AgentFleet` are schema-only here (reconciled by Gate and Fleet); `AgentWorkflow` is specified but not implemented.
+- **Controllers** for `AgentRelease`, `AgentDefinition`, `AgentSkill`, `AgentPrompt`, `MCPArtifact`, and the opt-in `SandboxRun` controller. Rendered children are applied with server-side apply, tracked with the `agents.weftplane.io/cleanup` finalizer and ordered drain, reported through conditions, and recorded with a deterministic digest-set annotation (`AgentRelease`). `SandboxRun` is cluster-scoped only, provisions and deletes `wp-sbx-*` namespaces, and enforces a wall-clock TTL under a teardown finalizer.
+- **Runtime adapters**, selected per release via `spec.runtime.adapter`:
+  - `kagent` — renders kagent `Agent`, `AgentTemplate`, `ModelConfig`, and `RemoteMCPServer` CRs plus a prompt `ConfigMap`.
+  - `custom-agent` — renders a plain `Deployment` + `Service` + `ConfigMap` (one set per unit, including sub-agents) with the published `bundle-puller` init container pulling bundle layers by digest.
+- **Validating admission webhook** (opt-in) for cross-resource and referential checks, plus a policy-gated render path (`policy.source: gate`) that requires `PolicyCompliant=True` before rendering; an explicit `PolicyCompliant=False` blocks regardless.
+- **Operations**: Prometheus metrics for render duration and sandbox teardown/orphan sweeps, a pre-upgrade CRD schema-diff gate (`crdUpgrade.enabled`), and optional namespace-scoped watch mode.
 
 ## Documentation
 
@@ -20,7 +23,7 @@ Part of the Weftplane platform.
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.1 --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.3 --namespace weftplane-system --create-namespace
 ```
 
 See the [chart README](chart/README.md) for values and adapter configuration.
@@ -29,11 +32,11 @@ See the [chart README](chart/README.md) for values and adapter configuration.
 
 ```sh
 make build   # build the manager binary
-make test    # go test ./... -race
+make test    # go test ./... -race -cover
 make run     # run the manager locally
 ```
 
-`go build ./... && go vet ./... && go test ./...` must pass before pushing (enforced by CI).
+`go build ./... && go vet ./... && go test ./...` must pass before pushing (enforced by CI). CI also runs the envtest integration suite (`make test-envtest`) and DCO/Conventional Commits checks.
 
 ## License
 
