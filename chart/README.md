@@ -5,7 +5,7 @@ Helm chart for the Weftplane Operator: the `agents.weftplane.io` CRDs (9 kinds, 
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.3 --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.4 --namespace weftplane-system --create-namespace
 ```
 
 ## Values
@@ -20,5 +20,5 @@ See [`values.yaml`](values.yaml). Key knobs:
 - `watchNamespaces` — namespace-scoped install with per-namespace RBAC; empty runs cluster-scoped.
 - `metrics.port` — metrics listener port (default `8080`) and the target port of the metrics Service (which listens on port `8080`; the endpoint is authn/authz-protected).
 - `crdUpgrade.enabled` — §9.5 pre-upgrade CRD schema-diff gate: refuses the upgrade when fields are removed or re-typed (not executed on first install).
-- `networkPolicy.*` — §7.5 default-deny for the operator pod; `0.0.0.0/0` defaults are the permissive development posture — pin `apiserverIngressCIDR`/`allowEgressCIDR` (and the registry pod port) per cluster in production.
+- `networkPolicy.*` — §7.5 default-deny for the operator pod; `apiserverPodPorts` (default `[6443]`, integer ports 1..65535, render-time validated) allows TCP egress to the apiserver POD port for post-DNAT CNIs where the apiserver Service (:443) DNATs to node port :6443 (Calico/Canal; `[]` or `{}` omits the rules for CNIs that preserve port 443). On post-DNAT CNIs `allowEgressCIDR` must cover the node/pod destination IPs, not just the Service VIP, for the 6443 rule to match; `0.0.0.0/0` defaults are the permissive development posture — pin `apiserverIngressCIDR`/`allowEgressCIDR` (and the registry pod port) per cluster in production.
 - `image.repository`, `replicaCount`, `resources`, `healthProbe.bindAddress`.

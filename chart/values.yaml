@@ -188,3 +188,12 @@ networkPolicy:
   # when the registry pods serve 443 directly. 5000 is the weftplane-registry
   # chart's containerPort.
   registryPodPort: 5000
+  # Apiserver POD ports allowed on egress: NetworkPolicies match POST-DNAT
+  # destinations, so a CNI that DNATs the kube-apiserver Service (:443) to
+  # the node/pod port (:6443 — Calico/Canal) drops leader-election and watch
+  # traffic under an allow-443-only policy. [6443] covers those CNIs; [] omits
+  # the rules for CNIs that preserve destination port 443. On post-DNAT CNIs
+  # allowEgressCIDR must cover the node/pod destination IPs, not just the
+  # Service VIP, for these rules to match. Each port must be an integer 1..65535
+  # (render-time validated).
+  apiserverPodPorts: [6443]

@@ -2,8 +2,8 @@ apiVersion: v2
 name: weftplane-operator
 description: Schema and reconciliation core of the Weftplane platform — agents.weftplane.io CRDs, controllers, and runtime adapters
 type: application
-version: 1.0.3
-appVersion: "1.0.3"
+version: 1.0.4
+appVersion: "1.0.4"
 home: https://github.com/weftplane/weftplane-operator
 license: Apache-2.0
 sources:
