@@ -23,10 +23,10 @@ Part of the Weftplane platform.
 ## Install
 
 ```sh
-helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.3 --namespace weftplane-system --create-namespace
+helm install weftplane-operator oci://ghcr.io/weftplane/weftplane-operator --version 1.0.4 --namespace weftplane-system --create-namespace
 ```
 
-See the [chart README](chart/README.md) for values and adapter configuration.
+See the [chart README](chart/README.md) for values and adapter configuration. On post-DNAT CNIs (Calico/Canal), pin `networkPolicy.allowEgressCIDR` to the node/pod destination IPs — not just the apiserver Service VIP — so the default `networkPolicy.apiserverPodPorts: [6443]` egress rule matches.
 
 ## Development
 

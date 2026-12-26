@@ -79,3 +79,79 @@ there. No secrets rule by design (§7.1: the Operator never reads Secrets). */}}
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 {{- end }}
 {{- end -}}
+
+{{/* Validated networkPolicy.apiserverPodPorts as a comma-separated list of
+integer ports in 1..65535. Accepts a YAML/JSON list, empty []/{}, bracket JSON
+strings, brace/CSV strings, and a scalar int/string as one port; rejects null,
+non-empty maps, non-numeric, fractional, negative, and out-of-range values at
+render time. */}}
+{{- define "weftplane-operator.apiserverPodPorts" -}}
+{{- $raw := .Values.networkPolicy.apiserverPodPorts -}}
+{{- $items := list -}}
+{{- if eq (kindOf $raw) "invalid" -}}
+{{- fail "networkPolicy.apiserverPodPorts must not be null" -}}
+{{- else if kindIs "slice" $raw -}}
+{{- $items = $raw -}}
+{{- else if kindIs "map" $raw -}}
+{{- if gt (len $raw) 0 -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: map must be empty, got %d entries" (len $raw)) -}}
+{{- end -}}
+{{- else if kindIs "string" $raw -}}
+{{- $s := trim $raw -}}
+{{- if or (eq $s "") (eq $s "[]") (eq $s "{}") -}}
+{{- /* explicit opt-out */ -}}
+{{- else if hasPrefix "[" $s -}}
+{{- if not (hasSuffix "]" $s) -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: malformed JSON list %q" $raw) -}}
+{{- end -}}
+{{- $inner := trim (trimSuffix "]" (trimPrefix "[" $s)) -}}
+{{- if ne $inner "" -}}
+{{- if not (regexMatch "^[0-9]+([[:space:]]*,[[:space:]]*[0-9]+)*$" $inner) -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: malformed JSON list %q" $raw) -}}
+{{- end -}}
+{{- $items = splitList "," $inner -}}
+{{- end -}}
+{{- else if and (hasPrefix "{" $s) (hasSuffix "}" $s) -}}
+{{- $inner := trim (trimSuffix "}" (trimPrefix "{" $s)) -}}
+{{- if ne $inner "" -}}
+{{- $items = splitList "," $inner -}}
+{{- end -}}
+{{- else -}}
+{{- $items = splitList "," $s -}}
+{{- end -}}
+{{- else if or (kindIs "int" $raw) (kindIs "int8" $raw) (kindIs "int16" $raw) (kindIs "int32" $raw) (kindIs "int64" $raw) (kindIs "uint" $raw) (kindIs "uint8" $raw) (kindIs "uint16" $raw) (kindIs "uint32" $raw) (kindIs "uint64" $raw) (kindIs "float32" $raw) (kindIs "float64" $raw) -}}
+{{- $items = list $raw -}}
+{{- else -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: unsupported value type %s" (kindOf $raw)) -}}
+{{- end -}}
+{{- $out := list -}}
+{{- range $item := $items -}}
+{{- $skip := false -}}
+{{- $f := 0.0 -}}
+{{- if kindIs "string" $item -}}
+{{- $v := trim $item -}}
+{{- if eq $v "" -}}
+{{- $skip = true -}}
+{{- else -}}
+{{- if not (regexMatch "^[0-9]+$" $v) -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: invalid port %q (must be an integer 1..65535)" $v) -}}
+{{- end -}}
+{{- $f = float64 $v -}}
+{{- end -}}
+{{- else if or (kindIs "int" $item) (kindIs "int8" $item) (kindIs "int16" $item) (kindIs "int32" $item) (kindIs "int64" $item) (kindIs "uint" $item) (kindIs "uint8" $item) (kindIs "uint16" $item) (kindIs "uint32" $item) (kindIs "uint64" $item) (kindIs "float32" $item) (kindIs "float64" $item) -}}
+{{- $f = float64 $item -}}
+{{- else -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: port must be an integer 1..65535, got %s (%v)" (kindOf $item) $item) -}}
+{{- end -}}
+{{- if not $skip -}}
+{{- if ne $f (floor $f) -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: port must be an integer 1..65535, got %v" $item) -}}
+{{- end -}}
+{{- if or (lt $f 1.0) (gt $f 65535.0) -}}
+{{- fail (printf "networkPolicy.apiserverPodPorts: port must be between 1 and 65535, got %v" $item) -}}
+{{- end -}}
+{{- $out = append $out (toString (int $f)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $out -}}
+{{- end -}}

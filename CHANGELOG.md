@@ -2,6 +2,28 @@
 
 Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
 
+## v1.0.4 (2026-12-27) (chart only — no image code change)
+
+### Added
+
+- **`networkPolicy.apiserverPodPorts`** (default `[6443]`). NetworkPolicies
+  match POST-DNAT destinations, so on CNIs that DNAT the kube-apiserver
+  Service (:443) to the pod/node port (:6443 — e.g. Calico/Canal) the
+  previous 443/8443/9443 egress allow never matched and controller
+  leader-election/watch traffic stalled. The operator NetworkPolicy now
+  renders a TCP egress rule to `networkPolicy.allowEgressCIDR` for each
+  listed apiserver pod port. Set `[]` or `{}` to omit the rules (CNIs that
+  preserve destination port 443), or supply a custom port list (scalar,
+  list, bracket/brace/CSV string accepted). Ports are validated at render
+  time as integers in 1..65535; null, malformed, non-numeric, fractional,
+  negative, and out-of-range values fail the render. On post-DNAT CNIs
+  `networkPolicy.allowEgressCIDR` must cover the node/pod destination IPs,
+  not just the Service VIP, for the 6443 rule to match. Existing
+  443/8443/9443 and `networkPolicy.registryPodPort` behavior is unchanged.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-operator --version
+1.0.4` (image tag `v1.0.4`).
+
 ## v1.0.3 (2026-12-16)
 
 ### Added

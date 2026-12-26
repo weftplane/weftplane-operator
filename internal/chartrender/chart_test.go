@@ -6,6 +6,7 @@ package chartrender
 import (
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,6 +76,127 @@ func find(docs []renderedDoc, kind string) []string {
 		}
 	}
 	return names
+}
+
+// expectRenderError runs helm template and requires it to fail.
+func expectRenderError(t *testing.T, setArgs ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm not on PATH")
+	}
+	chartDir, err := filepath.Abs("../../chart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string{"template", "rel", chartDir, "--namespace", "weftplane-system"}, setArgs...)
+	out, err := exec.Command("helm", args...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("helm template %v: expected render failure, got success:\n%s", setArgs, out)
+	}
+	return string(out)
+}
+
+func networkPolicyRaw(t *testing.T, out string) string {
+	t.Helper()
+	for _, doc := range strings.Split(out, "\n---") {
+		if strings.Contains(doc, "kind: NetworkPolicy") {
+			return doc
+		}
+	}
+	t.Fatal("render has no NetworkPolicy")
+	return ""
+}
+
+type npIPBlock struct {
+	CIDR string `json:"cidr"`
+}
+
+type npPeer struct {
+	IPBlock *npIPBlock `json:"ipBlock"`
+}
+
+type npPort struct {
+	Protocol string `json:"protocol"`
+	Port     int    `json:"port"`
+}
+
+type npEgressRule struct {
+	To    []npPeer `json:"to"`
+	Ports []npPort `json:"ports"`
+}
+
+type npDoc struct {
+	Kind string `json:"kind"`
+	Spec struct {
+		Egress []npEgressRule `json:"egress"`
+	} `json:"spec"`
+}
+
+func renderNetworkPolicy(t *testing.T, setArgs ...string) npDoc {
+	t.Helper()
+	raw := networkPolicyRaw(t, renderRaw(t, setArgs...))
+	var np npDoc
+	if err := yamlutil.Unmarshal([]byte(raw), &np); err != nil {
+		t.Fatalf("unmarshal NetworkPolicy: %v\n%s", err, raw)
+	}
+	if np.Kind != "NetworkPolicy" {
+		t.Fatalf("expected NetworkPolicy, got kind %q", np.Kind)
+	}
+	return np
+}
+
+var baseEgressPorts = []int{443, 8443, 9443, 5000}
+
+func ipBlockEgressRules(np npDoc, cidr string) []npEgressRule {
+	var rules []npEgressRule
+	for _, r := range np.Spec.Egress {
+		if len(r.To) == 1 && r.To[0].IPBlock != nil && r.To[0].IPBlock.CIDR == cidr {
+			rules = append(rules, r)
+		}
+	}
+	return rules
+}
+
+func isBaseEgressRule(r npEgressRule) bool {
+	if len(r.Ports) != len(baseEgressPorts) {
+		return false
+	}
+	for i, p := range r.Ports {
+		if p.Protocol != "TCP" || p.Port != baseEgressPorts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func assertBaseEgressRule(t *testing.T, np npDoc, cidr string) {
+	t.Helper()
+	for _, r := range ipBlockEgressRules(np, cidr) {
+		if isBaseEgressRule(r) {
+			return
+		}
+	}
+	t.Fatalf("NP missing base egress rule (TCP %v to %s); egress=%+v", baseEgressPorts, cidr, np.Spec.Egress)
+}
+
+// apiserverPodPorts returns the ports from the apiserver pod-port egress rules
+// and asserts each such rule has exactly one TCP port to the expected CIDR.
+func apiserverPodPorts(t *testing.T, np npDoc, cidr string) []int {
+	t.Helper()
+	var ports []int
+	for _, r := range ipBlockEgressRules(np, cidr) {
+		if isBaseEgressRule(r) {
+			continue
+		}
+		if len(r.Ports) != 1 {
+			t.Fatalf("apiserver pod-port egress rule must have exactly one port, got %+v", r.Ports)
+		}
+		if r.Ports[0].Protocol != "TCP" {
+			t.Fatalf("apiserver pod-port egress rule must use TCP, got %q", r.Ports[0].Protocol)
+		}
+		ports = append(ports, r.Ports[0].Port)
+	}
+	return ports
 }
 
 // TestChartRBACModes pins the RBAC mode split: cluster-scoped mode
@@ -183,6 +305,88 @@ func TestChartRegistryEgressAndCA(t *testing.T) {
 	).CombinedOutput(); err == nil {
 		t.Fatalf("caSecret without caSecretKey must fail at render time:\n%s", out)
 	}
+}
+
+// TestChartApiserverPodPortsEgress pins the 1.0.4 post-DNAT apiserver fix:
+// NetworkPolicies match POST-DNAT destinations, so on CNIs that DNAT the
+// kube-apiserver Service (:443) to the pod/node port (:6443 — Calico/Canal)
+// the default NP must render one TCP rule per apiserver pod port to
+// allowEgressCIDR, in addition to the base 443/8443/9443/5000 rule. Inputs
+// are normalized and validated (scalars, lists, bracket/brace/CSV strings),
+// empty lists omit the rule, and malformed/out-of-range/null values fail the
+// render.
+func TestChartApiserverPodPortsEgress(t *testing.T) {
+	const defaultCIDR = "0.0.0.0/0"
+	valid := []struct {
+		name    string
+		setArgs []string
+		want    []int
+		cidr    string
+	}{
+		{"default", nil, []int{6443}, defaultCIDR},
+		{"scalar int", []string{"--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, defaultCIDR},
+		{"bracket string", []string{"--set", "networkPolicy.apiserverPodPorts=[6443]"}, []int{6443}, defaultCIDR},
+		{"json bracket", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443]"}, []int{6443}, defaultCIDR},
+		{"json bracket with spaces", []string{"--set-json", `networkPolicy.apiserverPodPorts="[6443, 7443]"`}, []int{6443, 7443}, defaultCIDR},
+		{"brace list", []string{"--set", "networkPolicy.apiserverPodPorts={6443,7443}"}, []int{6443, 7443}, defaultCIDR},
+		{"brace string", []string{"--set-json", `networkPolicy.apiserverPodPorts="{6443,7443}"`}, []int{6443, 7443}, defaultCIDR},
+		{"csv string", []string{"--set-json", `networkPolicy.apiserverPodPorts="6443,7443"`}, []int{6443, 7443}, defaultCIDR},
+		{"multi-port json", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443,7443]"}, []int{6443, 7443}, defaultCIDR},
+		{"custom CIDR", []string{"--set", "networkPolicy.allowEgressCIDR=10.0.0.0/8", "--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, "10.0.0.0/8"},
+		{"empty bracket", []string{"--set", "networkPolicy.apiserverPodPorts=[]"}, nil, defaultCIDR},
+		{"empty brace", []string{"--set", "networkPolicy.apiserverPodPorts={}"}, nil, defaultCIDR},
+		{"empty json list", []string{"--set-json", "networkPolicy.apiserverPodPorts=[]"}, nil, defaultCIDR},
+		{"empty json map", []string{"--set-json", "networkPolicy.apiserverPodPorts={}"}, nil, defaultCIDR},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			np := renderNetworkPolicy(t, tc.setArgs...)
+			assertBaseEgressRule(t, np, tc.cidr)
+			if got := apiserverPodPorts(t, np, tc.cidr); !slices.Equal(got, tc.want) {
+				t.Fatalf("apiserver pod ports = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		setArgs []string
+		wantErr string
+	}{
+		{"malformed json missing bracket", []string{"--set", "networkPolicy.apiserverPodPorts=[6443"}, "malformed JSON list"},
+		{"malformed json non-numeric", []string{"--set", "networkPolicy.apiserverPodPorts=[abc]"}, "malformed JSON list"},
+		{"non-numeric", []string{"--set", "networkPolicy.apiserverPodPorts=abc"}, "invalid port"},
+		{"non-numeric in list", []string{"--set", "networkPolicy.apiserverPodPorts={6443,abc}"}, "invalid port"},
+		{"out of range", []string{"--set", "networkPolicy.apiserverPodPorts=70000"}, "between 1 and 65535"},
+		{"json list out of range", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443,70000]"}, "between 1 and 65535"},
+		{"zero", []string{"--set", "networkPolicy.apiserverPodPorts=0"}, "between 1 and 65535"},
+		{"negative", []string{"--set", "networkPolicy.apiserverPodPorts=-1"}, "between 1 and 65535"},
+		{"fractional float", []string{"--set-json", "networkPolicy.apiserverPodPorts=6443.5"}, "must be an integer"},
+		{"json list fractional", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443.5]"}, "must be an integer"},
+		{"null json", []string{"--set-json", "networkPolicy.apiserverPodPorts=null"}, "must not be null"},
+		{"null", []string{"--set", "networkPolicy.apiserverPodPorts=null"}, "must not be null"},
+		{"map with entries", []string{"--set-json", `networkPolicy.apiserverPodPorts={"a":1}`}, "map must be empty"},
+		{"bool", []string{"--set-json", "networkPolicy.apiserverPodPorts=true"}, "unsupported value type"},
+		{"null in list", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443,null]"}, "port must be an integer"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			out := expectRenderError(t, tc.setArgs...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error missing %q:\n%s", tc.wantErr, out)
+			}
+		})
+	}
+
+	t.Run("disabled renders no NP", func(t *testing.T) {
+		out := renderRaw(t, "--set", "networkPolicy.enabled=false")
+		if strings.Contains(out, "kind: NetworkPolicy") {
+			t.Fatal("networkPolicy.enabled=false must render no NetworkPolicy")
+		}
+		if docs := render(t, "--set", "networkPolicy.enabled=false"); len(find(docs, "NetworkPolicy")) != 0 {
+			t.Fatal("networkPolicy.enabled=false must render no NetworkPolicy")
+		}
+	})
 }
 
 // TestChartWebhookResource pins the 1.0.2 install-hardening fix: with
