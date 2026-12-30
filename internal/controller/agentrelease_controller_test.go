@@ -45,8 +45,9 @@ func newReconciler(t *testing.T, objs ...client.Object) (*AgentReleaseReconciler
 		WithObjects(objs...).
 		Build()
 	ca, err := customagent.New(customagent.Options{
-		PullerImage:  "ghcr.io/weftplane/bundle-puller@" + digest,
-		RuntimeImage: "ghcr.io/weftplane/agent-runtime@" + digest,
+		PullerImage:     "ghcr.io/weftplane/bundle-puller@" + digest,
+		RuntimeImage:    "ghcr.io/weftplane/agent-runtime@" + digest,
+		GatewayEndpoint: "http://gateway.weftplane-system.svc:8080/v1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -318,14 +319,175 @@ func TestReconcileDeleteForce(t *testing.T) {
 	}
 }
 
-// bundleStubAdapter renders one ConfigMap and declares whether it consumes
-// resolved bundle metadata; it exercises the controller's bundle wiring.
-type bundleStubAdapter struct{ needs bool }
+type stubLease struct {
+	token string
+	err   error
+	calls []leaseCall
+}
+
+type leaseCall struct {
+	namespace, name, digest string
+}
+
+func (s *stubLease) Refresh(_ context.Context, namespace, name, digest string) (string, error) {
+	s.calls = append(s.calls, leaseCall{namespace: namespace, name: name, digest: digest})
+	return s.token, s.err
+}
+
+func TestReconcileGatewayLeaseRefresh(t *testing.T) {
+	r, c := newReconciler(t, pinnedRelease(), overlayDefinition())
+	lease := &stubLease{token: "lease-token-1"}
+	r.Lease = lease
+	ctx := context.Background()
+	res, err := r.Reconcile(ctx, reqFor("default", "r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != gatewayLeaseRefreshInterval {
+		t.Errorf("requeue = %v, want %v", res.RequeueAfter, gatewayLeaseRefreshInterval)
+	}
+	if len(lease.calls) != 1 || lease.calls[0] != (leaseCall{namespace: "default", name: "r1", digest: digest}) {
+		t.Fatalf("lease refresh calls = %+v", lease.calls)
+	}
+	key := reqFor("default", "r1").NamespacedName
+	sec := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "wp-gw-lease-r1"}, sec); err != nil {
+		t.Fatalf("lease Secret not written: %v", err)
+	}
+	if string(sec.Data["token"]) != "lease-token-1" {
+		t.Errorf("lease token = %q", sec.Data["token"])
+	}
+	if sec.Annotations[agentsv1alpha1.AnnRuntimeMaintained] != agentsv1alpha1.RuntimeMaintainedTrue {
+		t.Errorf("lease Secret annotations = %v", sec.Annotations)
+	}
+	if len(sec.OwnerReferences) != 1 || sec.OwnerReferences[0].Name != "r1" {
+		t.Errorf("lease Secret ownerRefs = %+v", sec.OwnerReferences)
+	}
+	if cond := findCond(t, c, key, agentsv1alpha1.ConditionLeaseRefreshFailed); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reconcilekit.ReasonLeaseRefreshed {
+		t.Errorf("LeaseRefreshFailed = %+v, want False/LeaseRefreshed", cond)
+	}
+	rel := &agentsv1alpha1.AgentRelease{}
+	if err := c.Get(ctx, key, rel); err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range rel.Status.Children {
+		if child.Name == "wp-gw-lease-r1" {
+			t.Error("lease Secret entered status.children")
+		}
+	}
+}
+
+func TestReconcileGatewayLeaseFailureStillAppliesChildren(t *testing.T) {
+	r, c := newReconciler(t, pinnedRelease(), overlayDefinition())
+	r.Lease = &stubLease{err: fmt.Errorf("gateway lease refresh failed: status 503")}
+	ctx := context.Background()
+	res, err := r.Reconcile(ctx, reqFor("default", "r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != gatewayLeaseRefreshInterval {
+		t.Errorf("requeue = %v, want %v", res.RequeueAfter, gatewayLeaseRefreshInterval)
+	}
+	key := reqFor("default", "r1").NamespacedName
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "wp-r1"}, &appsv1.Deployment{}); err != nil {
+		t.Errorf("children must still apply on lease failure: %v", err)
+	}
+	if cond := findCond(t, c, key, agentsv1alpha1.ConditionLeaseRefreshFailed); cond == nil || cond.Status != metav1.ConditionTrue ||
+		cond.Reason != reconcilekit.ReasonLeaseRefreshFailed || cond.Message != "gateway lease refresh failed: status 503" {
+		t.Errorf("LeaseRefreshFailed = %+v, want True/LeaseRefreshFailed", cond)
+	}
+	childMissing(t, c, types.NamespacedName{Namespace: "default", Name: "wp-gw-lease-r1"}, &corev1.Secret{})
+	select {
+	case ev := <-r.Recorder.(*record.FakeRecorder).Events:
+		if !strings.Contains(ev, reconcilekit.EventLeaseRefreshFailed) {
+			t.Errorf("event = %q, want LeaseRefreshFailed", ev)
+		}
+	default:
+		t.Fatal("no LeaseRefreshFailed event recorded")
+	}
+}
+
+func TestReconcileGatewayLeaseNotConfiguredFailsClosed(t *testing.T) {
+	r, c := newReconciler(t, pinnedRelease(), overlayDefinition())
+	ctx := context.Background()
+	res, err := r.Reconcile(ctx, reqFor("default", "r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Errorf("requeue = %v, want 0 with no refresher configured", res.RequeueAfter)
+	}
+	key := reqFor("default", "r1").NamespacedName
+	if cond := findCond(t, c, key, agentsv1alpha1.ConditionLeaseRefreshFailed); cond == nil || cond.Status != metav1.ConditionTrue ||
+		cond.Reason != reconcilekit.ReasonLeaseRefreshFailed || !strings.Contains(cond.Message, "refresher is not configured") {
+		t.Errorf("LeaseRefreshFailed = %+v, want True/not configured", cond)
+	}
+	childMissing(t, c, types.NamespacedName{Namespace: "default", Name: "wp-gw-lease-r1"}, &corev1.Secret{})
+}
+
+func TestReconcileNonGatewayDoesNotRefreshLease(t *testing.T) {
+	def := overlayDefinition()
+	def.Spec.ModelProfile = agentsv1alpha1.ModelProfile{Provider: "Anthropic", Model: "claude-sonnet-5-5"}
+	r, c := newReconciler(t, pinnedRelease(), def)
+	lease := &stubLease{token: "unused"}
+	r.Lease = lease
+	ctx := context.Background()
+	res, err := r.Reconcile(ctx, reqFor("default", "r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != 0 || len(lease.calls) != 0 {
+		t.Errorf("non-Gateway release refreshed a lease: requeue=%v calls=%+v", res.RequeueAfter, lease.calls)
+	}
+	if cond := findCond(t, c, reqFor("default", "r1").NamespacedName, agentsv1alpha1.ConditionLeaseRefreshFailed); cond != nil {
+		t.Errorf("non-Gateway release has LeaseRefreshFailed = %+v", cond)
+	}
+	childMissing(t, c, types.NamespacedName{Namespace: "default", Name: "wp-gw-lease-r1"}, &corev1.Secret{})
+}
+
+func TestReconcileRejectsRuntimeMaintainedChildren(t *testing.T) {
+	res := bundle.Result{Meta: adapter.BundleMeta{
+		Artifact: agentsv1alpha1.ArtifactRef{Repository: "ghcr.io/weftplane/bundles", Digest: digest},
+		Config:   []byte(`{"schemaVersion":1}`),
+	}}
+	cases := map[string]client.Object{
+		"spoofed annotation": &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: "not-reserved", Namespace: "default",
+			Annotations: map[string]string{agentsv1alpha1.AnnRuntimeMaintained: agentsv1alpha1.RuntimeMaintainedTrue},
+		}},
+		"reserved prefix": &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "wp-gw-lease-other", Namespace: "default"}},
+	}
+	for name, child := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, c := bundleReconciler(t, res, nil, bundleRelease(), overlayDefinition())
+			r.Registry = adapter.NewRegistry(&bundleStubAdapter{needs: true, children: []client.Object{child}})
+			ctx := context.Background()
+			if _, err := r.Reconcile(ctx, reqFor("default", "r1")); err != nil {
+				t.Fatal(err)
+			}
+			rc := findCond(t, c, reqFor("default", "r1").NamespacedName, agentsv1alpha1.ConditionSyncFailed)
+			if rc == nil || rc.Status != metav1.ConditionTrue || rc.Reason != reconcilekit.ReasonRuntimeMaintainedSecret {
+				t.Errorf("SyncFailed = %+v, want RuntimeMaintainedSecret", rc)
+			}
+			childMissing(t, c, types.NamespacedName{Namespace: "default", Name: child.GetName()}, &corev1.Secret{})
+		})
+	}
+}
+
+// bundleStubAdapter renders one ConfigMap (or explicit children) and declares
+// whether it consumes resolved bundle metadata; it exercises controller wiring.
+type bundleStubAdapter struct {
+	needs    bool
+	children []client.Object
+}
 
 func (b *bundleStubAdapter) Name() string       { return "stub" }
 func (b *bundleStubAdapter) For(rt string) bool { return rt == "stub" }
 func (b *bundleStubAdapter) NeedsBundle() bool  { return b.needs }
 func (b *bundleStubAdapter) Define(_ context.Context, _ adapter.RenderInput) ([]client.Object, error) {
+	if len(b.children) > 0 {
+		return b.children, nil
+	}
 	return []client.Object{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "wp-r1-cfg", Namespace: "default"}}}, nil
 }
 func (b *bundleStubAdapter) Observe(_ context.Context, _ adapter.ObserveInput) (adapter.Observation, error) {

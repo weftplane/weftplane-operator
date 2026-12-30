@@ -182,7 +182,36 @@ func TestDigestSetDeterministic(t *testing.T) {
 	}
 }
 
-// TestApplySetsOwnerAndGVK covers the SSA-builder wiring that does not need a
+func TestDigestSetExcludesRuntimeMaintainedSecret(t *testing.T) {
+	cm := &corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: "wp-r1-cfg", Namespace: "default"},
+		Data:       map[string]string{"instructions": "do good"},
+	}
+	lease := &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "wp-gw-lease-r1", Namespace: "default",
+			Annotations: map[string]string{agentsv1alpha1.AnnRuntimeMaintained: agentsv1alpha1.RuntimeMaintainedTrue},
+		},
+		Data: map[string][]byte{"token": []byte("token-value")},
+	}
+	refs, set, err := DigestSet([]client.Object{cm, lease})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, plainSet, err := DigestSet([]client.Object{cm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].Name != "wp-r1-cfg" {
+		t.Fatalf("runtime-maintained Secret entered digest refs: %+v", refs)
+	}
+	if set != plainSet {
+		t.Fatalf("runtime-maintained Secret changed the digest-set: %s vs %s", set, plainSet)
+	}
+}
+
 // real apiserver: GVK resolution and controller-reference stamping.
 func TestApplySetsOwnerAndGVK(t *testing.T) {
 	s := testScheme(t)

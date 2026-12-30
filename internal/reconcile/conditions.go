@@ -17,19 +17,21 @@ import (
 
 // Event reasons (design-operator.md §3.3, §6.4, §6.5, freeze condition C1).
 const (
-	EventReconciled        = "Reconciled"
-	EventRenderFailed      = "RenderFailed"
-	EventChildrenUnhealthy = "ChildrenUnhealthy"
-	EventPolicyBlocked     = "PolicyBlocked"
-	EventDrained           = "Drained"
-	EventForceDeleted      = "ForceDeleted"
-	EventAdapterMissing    = "AdapterMissing"
-	EventAdapterCrash      = "AdapterCrash"
-	EventDigestUnpinned    = "DigestUnpinned"
-	EventBundleUnavailable = "BundleUnavailable"
-	EventBundleStale       = "BundleStale"
-	EventHostNotAllowed    = "HostNotAllowed"
-	EventDecisionIDSkipped = "DecisionIDSkipped"
+	EventReconciled              = "Reconciled"
+	EventRenderFailed            = "RenderFailed"
+	EventChildrenUnhealthy       = "ChildrenUnhealthy"
+	EventPolicyBlocked           = "PolicyBlocked"
+	EventDrained                 = "Drained"
+	EventForceDeleted            = "ForceDeleted"
+	EventAdapterMissing          = "AdapterMissing"
+	EventAdapterCrash            = "AdapterCrash"
+	EventDigestUnpinned          = "DigestUnpinned"
+	EventBundleUnavailable       = "BundleUnavailable"
+	EventBundleStale             = "BundleStale"
+	EventHostNotAllowed          = "HostNotAllowed"
+	EventDecisionIDSkipped       = "DecisionIDSkipped"
+	EventLeaseRefreshFailed      = "LeaseRefreshFailed"
+	EventRuntimeMaintainedSecret = "RuntimeMaintainedSecret"
 
 	// Named refusal events mirror the fail-closed render-seam reasons above:
 	// the event reason equals the condition reason for exact greppability.
@@ -47,16 +49,19 @@ const (
 
 // SyncFailedReason values carry the failure cause (design §4.11; freeze C1).
 const (
-	ReasonDigestUnpinned    = "DigestUnpinned"
-	ReasonDigestMismatch    = "DigestMismatch"
-	ReasonRenderFailed      = "RenderFailed"
-	ReasonAdapterMissing    = "AdapterMissing"
-	ReasonAdapterCrash      = "AdapterCrash"
-	ReasonSSAConflict       = "SSAConflict"
-	ReasonBundleUnavailable = "BundleUnavailable"
-	ReasonBundleStale       = "BundleStale"
-	ReasonHostNotAllowed    = "HostNotAllowed"
-	ReasonPolicyBlocked     = "PolicyBlocked"
+	ReasonDigestUnpinned          = "DigestUnpinned"
+	ReasonDigestMismatch          = "DigestMismatch"
+	ReasonRenderFailed            = "RenderFailed"
+	ReasonAdapterMissing          = "AdapterMissing"
+	ReasonAdapterCrash            = "AdapterCrash"
+	ReasonSSAConflict             = "SSAConflict"
+	ReasonBundleUnavailable       = "BundleUnavailable"
+	ReasonBundleStale             = "BundleStale"
+	ReasonHostNotAllowed          = "HostNotAllowed"
+	ReasonPolicyBlocked           = "PolicyBlocked"
+	ReasonLeaseRefreshFailed      = "LeaseRefreshFailed"
+	ReasonLeaseRefreshed          = "LeaseRefreshed"
+	ReasonRuntimeMaintainedSecret = "RuntimeMaintainedSecret"
 )
 
 // Fail-closed render seams are surfaced through adapter.RenderError with one

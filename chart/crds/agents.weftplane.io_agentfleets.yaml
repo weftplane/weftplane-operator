@@ -179,7 +179,11 @@ spec:
                     type: object
                 type: object
               releaseRef:
-                description: ReleaseRef is the source AgentRelease (same namespace).
+                description: |-
+                  ReleaseRef is the source AgentRelease. It resolves in the AgentFleet's own
+                  namespace by default, or in the namespace named by the AgentFleet metadata
+                  annotation `weftplane.io/release-namespace` when present and non-empty
+                  (Fleet validates it as a DNS-1123 label and fails closed when invalid).
                 properties:
                   name:
                     description: Name is a DNS-1123 subdomain.

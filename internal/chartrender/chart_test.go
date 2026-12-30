@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 )
 
@@ -17,8 +18,20 @@ type renderedDoc struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
 	Metadata   struct {
-		Name string `yaml:"name"`
+		Name      string `yaml:"name"`
+		Namespace string `yaml:"namespace"`
 	} `yaml:"metadata"`
+	Rules   []rbacv1.PolicyRule `yaml:"rules"`
+	RoleRef struct {
+		APIGroup string `yaml:"apiGroup"`
+		Kind     string `yaml:"kind"`
+		Name     string `yaml:"name"`
+	} `yaml:"roleRef"`
+	Subjects []struct {
+		Kind      string `yaml:"kind"`
+		Name      string `yaml:"name"`
+		Namespace string `yaml:"namespace"`
+	} `yaml:"subjects"`
 }
 
 func render(t *testing.T, setArgs ...string) []renderedDoc {
@@ -200,11 +213,14 @@ func apiserverPodPorts(t *testing.T, np npDoc, cidr string) []int {
 }
 
 // TestChartRBACModes pins the RBAC mode split: cluster-scoped mode
-// renders the ClusterRole + ClusterRoleBinding; namespaced mode renders NO
-// cluster-scoped RBAC at all (a dangling ClusterRoleBinding whose
-// roleRef names a deliberately-unrendered ClusterRole is pre-authorized RBAC —
-// roleRef is immutable, so it arms itself the moment a same-named role
-// exists). The §9.5 crddiff-hook ClusterRole is mode-independent by design.
+// renders the ClusterRole + ClusterRoleBinding; namespaced mode renders no
+// operator ClusterRole/RoleBinding, only namespaced Roles plus the two
+// mode-independent cluster-scoped sets the operator needs (the self-deleting
+// §9.5 crddiff hook and the metrics-auth TokenReview/SubjectAccessReview
+// grant — cluster-scoped APIs a namespaced Role cannot grant). A dangling
+// ClusterRoleBinding whose roleRef names a deliberately-unrendered
+// ClusterRole is pre-authorized RBAC — roleRef is immutable, so it arms
+// itself the moment a same-named role exists.
 func TestChartRBACModes(t *testing.T) {
 	cluster := render(t)
 	if n := len(find(cluster, "ClusterRoleBinding")); n != 2 { // operator + crddiff hook
@@ -214,26 +230,118 @@ func TestChartRBACModes(t *testing.T) {
 		t.Fatalf("cluster mode: want 2 ClusterRoles, got %v", clusterRoles)
 	}
 
-	// Namespaced mode: the ONLY cluster-scoped RBAC allowed is the §9.5
-	// crddiff hook set (mode-independent, self-deleting, role rendered
-	// alongside the binding — never dangling). Everything else must be
-	// namespaced.
 	namespaced := render(t, "--set", "watchNamespaces={weftplane-system,team-a}")
 	for _, name := range find(namespaced, "ClusterRoleBinding") {
-		if !strings.HasSuffix(name, "-crddiff-hook") {
+		if !strings.HasSuffix(name, "-crddiff-hook") && !strings.HasSuffix(name, "-metrics-auth") {
 			t.Fatalf("namespaced mode renders unexpected cluster-scoped RBAC: ClusterRoleBinding %q", name)
 		}
 	}
 	for _, name := range find(namespaced, "ClusterRole") {
-		if !strings.HasSuffix(name, "-crddiff-hook") {
+		if !strings.HasSuffix(name, "-crddiff-hook") && !strings.HasSuffix(name, "-metrics-auth") {
 			t.Fatalf("namespaced mode renders unexpected cluster-scoped RBAC: ClusterRole %q", name)
 		}
+	}
+	if got := find(namespaced, "ClusterRole"); len(got) != 2 { // crddiff hook + metrics-auth
+		t.Fatalf("namespaced mode: want 2 ClusterRoles, got %v", got)
+	}
+	if got := find(namespaced, "ClusterRoleBinding"); len(got) != 2 {
+		t.Fatalf("namespaced mode: want 2 ClusterRoleBindings, got %v", got)
 	}
 	if got := find(namespaced, "Role"); len(got) != 3 { // two managed namespaces + leases
 		t.Fatalf("namespaced mode: want 3 Roles, got %v", got)
 	}
 	if got := find(namespaced, "RoleBinding"); len(got) != 3 {
 		t.Fatalf("namespaced mode: want 3 RoleBindings, got %v", got)
+	}
+}
+
+// TestChartMetricsAuthRBAC pins the D6 fix: /metrics runs
+// filters.WithAuthenticationAndAuthorization, which calls TokenReview and
+// SubjectAccessReview — cluster-scoped APIs, so a namespaced Role cannot grant
+// them. Cluster-scoped mode carries both rules (once each) on the operator
+// ClusterRole; namespaced mode renders a dedicated ClusterRole +
+// ClusterRoleBinding bound to the operator ServiceAccount.
+func TestChartMetricsAuthRBAC(t *testing.T) {
+	wantRules := []struct {
+		group, resource, verb string
+	}{
+		{"authentication.k8s.io", "tokenreviews", "create"},
+		{"authorization.k8s.io", "subjectaccessreviews", "create"},
+	}
+	ruleCount := func(rules []rbacv1.PolicyRule, group, resource, verb string) int {
+		n := 0
+		for _, r := range rules {
+			if slices.Contains(r.APIGroups, group) && slices.Contains(r.Resources, resource) && slices.Contains(r.Verbs, verb) {
+				n++
+			}
+		}
+		return n
+	}
+	nonResourceCount := func(rules []rbacv1.PolicyRule, url, verb string) int {
+		n := 0
+		for _, r := range rules {
+			if slices.Contains(r.NonResourceURLs, url) && slices.Contains(r.Verbs, verb) {
+				n++
+			}
+		}
+		return n
+	}
+	findDoc := func(docs []renderedDoc, kind, name string) *renderedDoc {
+		for i := range docs {
+			if docs[i].Kind == kind && docs[i].Metadata.Name == name {
+				return &docs[i]
+			}
+		}
+		return nil
+	}
+
+	cluster := render(t)
+	main := findDoc(cluster, "ClusterRole", "weftplane-operator")
+	if main == nil {
+		t.Fatal("cluster mode: missing operator ClusterRole")
+	}
+	for _, w := range wantRules {
+		if got := ruleCount(main.Rules, w.group, w.resource, w.verb); got != 1 {
+			t.Fatalf("cluster mode: operator ClusterRole %s/%s %s rule count = %d, want 1", w.group, w.resource, w.verb, got)
+		}
+	}
+	if got := nonResourceCount(main.Rules, "/metrics", "get"); got != 1 {
+		t.Fatalf("cluster mode: operator ClusterRole /metrics get rule count = %d, want 1", got)
+	}
+	for _, name := range find(cluster, "ClusterRole") {
+		if strings.HasSuffix(name, "-metrics-auth") {
+			t.Fatalf("cluster mode must not render a separate metrics-auth ClusterRole: %q", name)
+		}
+	}
+	for _, name := range find(cluster, "ClusterRoleBinding") {
+		if strings.HasSuffix(name, "-metrics-auth") {
+			t.Fatalf("cluster mode must not render a separate metrics-auth ClusterRoleBinding: %q", name)
+		}
+	}
+
+	namespaced := render(t, "--set", "watchNamespaces={weftplane-system,team-a}")
+	role := findDoc(namespaced, "ClusterRole", "weftplane-operator-metrics-auth")
+	if role == nil {
+		t.Fatal("namespaced mode: missing metrics-auth ClusterRole")
+	}
+	for _, w := range wantRules {
+		if got := ruleCount(role.Rules, w.group, w.resource, w.verb); got != 1 {
+			t.Fatalf("namespaced mode: metrics-auth ClusterRole %s/%s %s rule count = %d, want 1", w.group, w.resource, w.verb, got)
+		}
+	}
+	if got := nonResourceCount(role.Rules, "/metrics", "get"); got != 1 {
+		t.Fatalf("namespaced mode: metrics-auth ClusterRole /metrics get rule count = %d, want 1", got)
+	}
+	binding := findDoc(namespaced, "ClusterRoleBinding", "weftplane-operator-metrics-auth")
+	if binding == nil {
+		t.Fatal("namespaced mode: missing metrics-auth ClusterRoleBinding")
+	}
+	if binding.RoleRef.Kind != "ClusterRole" || binding.RoleRef.Name != "weftplane-operator-metrics-auth" {
+		t.Fatalf("metrics-auth binding roleRef = %+v, want ClusterRole weftplane-operator-metrics-auth", binding.RoleRef)
+	}
+	if len(binding.Subjects) != 1 || binding.Subjects[0].Kind != "ServiceAccount" ||
+		binding.Subjects[0].Name != "weftplane-operator" || binding.Subjects[0].Namespace != "weftplane-system" {
+		t.Fatalf("metrics-auth binding subjects = %+v, want ServiceAccount weftplane-operator/weftplane-system", binding.Subjects)
 	}
 }
 
@@ -251,12 +359,12 @@ func TestChartKagentRulesFoldIntoNamespacedRoles(t *testing.T) {
 		"--set", "adapters.kagent.enabled=true",
 	)
 	for _, name := range find(docs, "ClusterRoleBinding") {
-		if !strings.HasSuffix(name, "-crddiff-hook") {
+		if !strings.HasSuffix(name, "-crddiff-hook") && !strings.HasSuffix(name, "-metrics-auth") {
 			t.Fatalf("namespaced+kagent renders unexpected ClusterRoleBinding %q", name)
 		}
 	}
 	for _, name := range find(docs, "ClusterRole") {
-		if !strings.HasSuffix(name, "-crddiff-hook") {
+		if !strings.HasSuffix(name, "-crddiff-hook") && !strings.HasSuffix(name, "-metrics-auth") {
 			t.Fatalf("namespaced+kagent renders unexpected ClusterRole %q", name)
 		}
 	}
@@ -458,5 +566,167 @@ func TestChartWebhookResource(t *testing.T) {
 
 	if def := render(t); len(find(def, "ValidatingWebhookConfiguration")) != 0 {
 		t.Fatal("webhook disabled (default) must render no ValidatingWebhookConfiguration")
+	}
+
+	// Every served resource also matches its status subresource for UPDATE so
+	// status writes do not bypass the VWC.
+	if got := strings.Count(out, "operations: [\"UPDATE\"]"); got != 8 {
+		t.Fatalf("want 8 status-subresource UPDATE rules, got %d", got)
+	}
+	for _, res := range []string{"agentreleases", "agentdefinitions", "agentskills", "agentprompts", "mcpartifacts", "agentworkflows", "agentpolicies", "agentfleets"} {
+		if !strings.Contains(out, "resources: [\""+res+"/status\"]") {
+			t.Errorf("VWC missing status rule for %s/status", res)
+		}
+	}
+}
+
+type vwcDoc struct {
+	Kind     string `yaml:"kind"`
+	Webhooks []struct {
+		NamespaceSelector struct {
+			MatchExpressions []struct {
+				Key      string   `yaml:"key"`
+				Operator string   `yaml:"operator"`
+				Values   []string `yaml:"values"`
+			} `yaml:"matchExpressions"`
+		} `yaml:"namespaceSelector"`
+	} `yaml:"webhooks"`
+}
+
+func renderVWC(t *testing.T, setArgs ...string) vwcDoc {
+	t.Helper()
+	raw := renderRaw(t, setArgs...)
+	for _, doc := range strings.Split(raw, "\n---") {
+		if !strings.Contains(doc, "kind: ValidatingWebhookConfiguration") {
+			continue
+		}
+		var v vwcDoc
+		if err := yamlutil.Unmarshal([]byte(doc), &v); err != nil {
+			t.Fatalf("unmarshal ValidatingWebhookConfiguration: %v\n%s", err, doc)
+		}
+		return v
+	}
+	t.Fatal("render has no ValidatingWebhookConfiguration")
+	return vwcDoc{}
+}
+
+// TestChartWebhookNamespaceSelector pins the D8 dedupe: namespaceExclude and
+// the release namespace collapse to one value when they match (the default
+// weftplane-system), empty/whitespace namespaceExclude contributes nothing,
+// and distinct values render in order.
+func TestChartWebhookNamespaceSelector(t *testing.T) {
+	cases := []struct {
+		name   string
+		set    []string
+		values []string
+	}{
+		{"default collapses duplicate", nil, []string{"weftplane-system"}},
+		{"distinct exclude renders both", []string{"--set", "webhook.namespaceExclude=team-exclude"}, []string{"team-exclude", "weftplane-system"}},
+		{"empty exclude omitted", []string{"--set-string", "webhook.namespaceExclude="}, []string{"weftplane-system"}},
+		{"whitespace exclude omitted", []string{"--set-json", `webhook.namespaceExclude="   "`}, []string{"weftplane-system"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set := append([]string{"--set", "webhook.enabled=true"}, tc.set...)
+			vwc := renderVWC(t, set...)
+			if len(vwc.Webhooks) != 8 {
+				t.Fatalf("want 8 webhooks, got %d", len(vwc.Webhooks))
+			}
+			for i, wh := range vwc.Webhooks {
+				exprs := wh.NamespaceSelector.MatchExpressions
+				if len(exprs) != 1 || exprs[0].Key != "kubernetes.io/metadata.name" || exprs[0].Operator != "NotIn" {
+					t.Fatalf("webhook %d namespaceSelector shape = %+v", i, exprs)
+				}
+				if !slices.Equal(exprs[0].Values, tc.values) {
+					t.Fatalf("webhook %d namespaceSelector values = %v, want %v", i, exprs[0].Values, tc.values)
+				}
+			}
+		})
+	}
+}
+
+func TestChartGatewayLeaseAndCustomAgentEndpoint(t *testing.T) {
+	pin := "x@sha256:" + strings.Repeat("a", 64)
+	args := []string{
+		"--set", "gatewayLease.enabled=true",
+		"--set-string", "gatewayLease.endpoint=https://gateway.weftplane-system.svc:9443",
+		"--set", "gatewayLease.clusterName=dev-cluster",
+		"--set", "gatewayLease.clientSecret=operator-spiffe",
+		"--set", "gatewayLease.caSecret=gateway-internal-ca",
+		"--set", "adapters.customAgent.enabled=true",
+		"--set", "adapters.customAgent.pullerImage=" + pin,
+		"--set", "adapters.customAgent.runtimeImage=" + pin,
+		"--set-string", "adapters.customAgent.gatewayEndpoint=http://gateway.weftplane-system.svc:8080/v1",
+	}
+	out := renderRaw(t, args...)
+	for _, want := range []string{
+		"--gateway-lease-endpoint=https://gateway.weftplane-system.svc:9443",
+		"--gateway-lease-cluster=dev-cluster",
+		"--gateway-lease-client-cert=/etc/wp-gateway-lease/client/tls.crt",
+		"--gateway-lease-client-key=/etc/wp-gateway-lease/client/tls.key",
+		"--gateway-lease-ca=/etc/wp-gateway-lease/ca/ca.crt",
+		"--custom-agent-gateway-endpoint=http://gateway.weftplane-system.svc:8080/v1",
+		"secretName: operator-spiffe",
+		"secretName: gateway-internal-ca",
+		"mountPath: /etc/wp-gateway-lease/client",
+		"mountPath: /etc/wp-gateway-lease/ca",
+		"resources: [\"secrets\"]",
+		"verbs: [\"create\", \"update\", \"patch\"]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("gatewayLease render missing %q", want)
+		}
+	}
+	if strings.Contains(out, "resources: [\"secrets\"]\n    verbs: [\"get\"") {
+		t.Error("gateway lease secret rule must be write-only (no get/list/watch)")
+	}
+	// Extract the secrets rule and pin its exact verbs as write-only.
+	idx := strings.Index(out, "resources: [\"secrets\"]")
+	if idx < 0 {
+		t.Fatal("missing gateway lease secrets rule")
+	}
+	rule := out[idx:]
+	if end := strings.Index(rule, "scope:"); end >= 0 {
+		if end > 200 {
+			end = 200
+		}
+		rule = rule[:end]
+	}
+	if !strings.Contains(rule, "verbs: [\"create\", \"update\", \"patch\"]") {
+		t.Errorf("gateway lease secrets rule verbs are not write-only:\n%s", rule)
+	}
+
+	def := renderRaw(t)
+	for _, unwanted := range []string{"--gateway-lease-", "gateway-lease-client", "operator-spiffe", "gateway-internal-ca", "resources: [\"secrets\"]"} {
+		if strings.Contains(def, unwanted) {
+			t.Errorf("default render must not contain %q", unwanted)
+		}
+	}
+
+	// Namespaced mode folds the write-only lease rule into per-namespace Roles.
+	ns := renderRaw(t,
+		"--set", "watchNamespaces={weftplane-system}",
+		"--set", "gatewayLease.enabled=true",
+		"--set-string", "gatewayLease.endpoint=https://gateway.weftplane-system.svc:9443",
+		"--set", "gatewayLease.clusterName=dev-cluster",
+		"--set", "gatewayLease.clientSecret=operator-spiffe",
+		"--set", "gatewayLease.caSecret=gateway-internal-ca",
+	)
+	if !strings.Contains(ns, "resources: [\"secrets\"]") || !strings.Contains(ns, "verbs: [\"create\", \"update\", \"patch\"]") {
+		t.Error("namespaced mode missing write-only gateway lease secrets rule")
+	}
+
+	for _, tc := range []struct {
+		name string
+		set  []string
+	}{
+		{"http endpoint", []string{"--set", "gatewayLease.enabled=true", "--set", "gatewayLease.endpoint=http://gw:9443", "--set", "gatewayLease.clusterName=c", "--set", "gatewayLease.clientSecret=s", "--set", "gatewayLease.caSecret=c"}},
+		{"missing cluster", []string{"--set", "gatewayLease.enabled=true", "--set-string", "gatewayLease.endpoint=https://gw:9443", "--set", "gatewayLease.clientSecret=s", "--set", "gatewayLease.caSecret=c"}},
+		{"missing client secret", []string{"--set", "gatewayLease.enabled=true", "--set-string", "gatewayLease.endpoint=https://gw:9443", "--set", "gatewayLease.clusterName=c", "--set", "gatewayLease.caSecret=c"}},
+		{"missing ca secret", []string{"--set", "gatewayLease.enabled=true", "--set-string", "gatewayLease.endpoint=https://gw:9443", "--set", "gatewayLease.clusterName=c", "--set", "gatewayLease.clientSecret=s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectRenderError(t, tc.set...)
+		})
 	}
 }

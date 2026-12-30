@@ -244,7 +244,7 @@ func (r *SandboxRunReconciler) provision(ctx context.Context, key types.Namespac
 			return ctrl.Result{}, err
 		}
 	}
-	dep, err := sandboxDeployment(runID, r.RuntimeImage, cr.Spec.GatewayLease.SecretName, cr.Spec.Resources, cfg)
+	dep, err := sandboxDeployment(runID, r.RuntimeImage, cr.Spec.GatewayLease.SecretName, cr.Spec.Resources, cfg, cr.Annotations[agentsv1alpha1.AnnReleaseDigest])
 	if err != nil {
 		return r.refuse(ctx, key, cr, ReasonSandboxInvalidResources, err.Error())
 	}

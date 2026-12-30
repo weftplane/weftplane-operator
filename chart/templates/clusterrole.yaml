@@ -54,10 +54,28 @@ rules:
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["get"]
-  # secrets: none — the Operator never reads Secrets (design-operator.md §7.1),
-  # with ONE sanctioned exception (§4.12): when the sandbox lane is enabled,
-  # the controller copies the §5.3 lease/ingest Secrets from the CR namespace
-  # into wp-sbx-* namespaces (SSA; content never logged).
+  # /metrics authentication and authorization
+  # (filters.WithAuthenticationAndAuthorization): TokenReview and
+  # SubjectAccessReview are cluster-scoped APIs, so only a ClusterRole can
+  # grant them. Namespaced mode gets a dedicated ClusterRole in
+  # rbac-metrics-auth.yaml.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+  # secrets: none for user Secrets (design-operator.md §7.1). Sanctioned
+  # exceptions: §7.5 gateway lease refresh writes wp-gw-lease-* release
+  # Secrets (write-only: create/update/patch, never get/list/watch) and
+  # §4.12 sandbox lease/ingest copies below.
+  {{- if .Values.gatewayLease.enabled }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update", "patch"]
+  {{- end }}
   {{- if .Values.sandbox.enabled }}
   # §4.12 SandboxRun (design-studio.md §5): reconcile + status.
   - apiGroups: ["agents.weftplane.io"]

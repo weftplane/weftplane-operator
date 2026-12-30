@@ -20,6 +20,7 @@ import (
 
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
 	"github.com/weftplane/weftplane-operator/internal/adapter"
+	"github.com/weftplane/weftplane-operator/internal/agentcfg"
 	reconcilekit "github.com/weftplane/weftplane-operator/internal/reconcile"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -162,7 +163,7 @@ func (a *Adapter) Define(ctx context.Context, in adapter.RenderInput) ([]client.
 		if len(p.Parameters) > 0 {
 			return "", refusef(reconcilekit.ReasonParametersUnsupported, "modelProfile.parameters are not mapped by the kagent adapter; kagent parameters are typed per-provider and unmapped keys fail closed (D-op-05)")
 		}
-		name := modelConfigName(p, in.Release.Spec.Artifact.Digest)
+		name := modelConfigName(p, in.Release.Spec.Artifact.Digest, in.Release.Name)
 		if prev, ok := modelConfigBaseURLs[name]; ok {
 			if prev != p.BaseURL {
 				return "", refusef(reconcilekit.ReasonModelConfigConflict, "model config name collision: provider %q model %q profiles differ in baseUrl but hash to %s", p.Provider, p.Model, name)
@@ -174,7 +175,7 @@ func (a *Adapter) Define(ctx context.Context, in adapter.RenderInput) ([]client.
 			return "", err
 		}
 		modelConfigBaseURLs[name] = p.BaseURL
-		modelConfigs[name] = modelConfigObject(name, ns, p, renderedProvider(p), blockKey, block)
+		modelConfigs[name] = modelConfigObject(name, ns, in.Release.Name, p, renderedProvider(p), blockKey, block)
 		return name, nil
 	}
 
@@ -368,8 +369,14 @@ func childLabels() map[string]string {
 
 // modelConfigName content-addresses the ModelConfig over provider, model, and
 // the release artifact digest (§4.10): first 8 lowercase hex chars of sha256.
-func modelConfigName(p agentsv1alpha1.ModelProfile, artifactDigest string) string {
-	sum := sha256.Sum256([]byte(p.Provider + "\n" + p.Model + "\n" + artifactDigest))
+// Gateway profiles also bind the release name because their apiKeySecret is the
+// per-release lease Secret (§7.5).
+func modelConfigName(p agentsv1alpha1.ModelProfile, artifactDigest, releaseName string) string {
+	input := p.Provider + "\n" + p.Model + "\n" + artifactDigest
+	if p.Provider == "Gateway" {
+		input += "\n" + releaseName
+	}
+	sum := sha256.Sum256([]byte(input))
 	return "wp-mc-" + hex.EncodeToString(sum[:4])
 }
 
@@ -448,12 +455,15 @@ func optionalBaseURL(p agentsv1alpha1.ModelProfile, block, field string) (string
 	return block, map[string]interface{}{field: p.BaseURL}, nil
 }
 
-func modelConfigObject(name, ns string, p agentsv1alpha1.ModelProfile, provider, blockKey string, block map[string]interface{}) *unstructured.Unstructured {
+func modelConfigObject(name, ns, releaseName string, p agentsv1alpha1.ModelProfile, provider, blockKey string, block map[string]interface{}) *unstructured.Unstructured {
 	spec := map[string]interface{}{"provider": provider, "model": p.Model}
 	if block != nil {
 		spec[blockKey] = block
 	}
-	if p.APIKeySecretRef != nil {
+	if p.Provider == "Gateway" {
+		spec["apiKeySecret"] = agentcfg.LeaseSecretName(releaseName)
+		spec["apiKeySecretKey"] = agentcfg.LeaseTokenKey
+	} else if p.APIKeySecretRef != nil {
 		spec["apiKeySecret"] = p.APIKeySecretRef.Name
 		spec["apiKeySecretKey"] = p.APIKeySecretRef.Key
 	}

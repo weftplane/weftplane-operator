@@ -2,10 +2,12 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -13,7 +15,14 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
+
+func statusContext() context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{SubResource: "status"},
+	})
+}
 
 var pin = "sha256:" + strings.Repeat("a", 64)
 
@@ -103,6 +112,36 @@ func TestValidateRelease(t *testing.T) {
 	equal.Annotations[agentsv1alpha1.AnnFleetRevision] = "42"
 	if err := v.validateRelease(ctx, old, equal); err != nil {
 		t.Fatalf("fleet-revision equal re-apply rejected: %v", err)
+	}
+
+	// Status-subresource writes skip digest/annotation checks (a legacy object
+	// with a stale, malformed, or missing pin must still persist controller
+	// status) and external ServiceAccount reads, but retain fleet-revision
+	// monotonicity.
+	statusCtx := statusContext()
+	ghostOld, ghostNew := rel("ghost", pin), rel("ghost", pin)
+	if err := v.validateRelease(statusCtx, ghostOld, ghostNew); err != nil {
+		t.Fatalf("status write refused after SA deletion: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		ann  string
+	}{
+		{"mismatched digest", "sha256:" + strings.Repeat("b", 64)},
+		{"malformed digest", "v1"},
+		{"missing digest", ""},
+	} {
+		legacyOld, legacyNew := rel("", tc.ann), rel("", tc.ann)
+		if err := v.validateRelease(statusCtx, legacyOld, legacyNew); err != nil {
+			t.Fatalf("status write with legacy %s refused: %v", tc.name, err)
+		}
+	}
+	statusOld := rel("", pin)
+	statusOld.Status.AppliedFleetRevision = 42
+	statusRegressed := rel("", pin)
+	statusRegressed.Annotations[agentsv1alpha1.AnnFleetRevision] = "41"
+	if err := v.validateRelease(statusCtx, statusOld, statusRegressed); err == nil {
+		t.Error("status write fleet-revision regression accepted")
 	}
 }
 
@@ -310,6 +349,72 @@ func TestValidateDefinition(t *testing.T) {
 	v2 := &Validators{Reader: readerWith(t, mcp, skill, sub)}
 	if err := v2.validateDefinition(ctx, cycle); err == nil {
 		t.Error("sub-agent cycle reaching root accepted (D-op-11)")
+	}
+
+	// Status writes skip cross-resource reads (even with an empty reader) so a
+	// definition's status is writable after its referenced objects are gone.
+	dangling := def.DeepCopy()
+	dangling.Status.ObservedGeneration = 2
+	if err := (&Validators{Reader: readerWith(t)}).validateDefinition(statusContext(), dangling); err != nil {
+		t.Fatalf("status write on definition refused: %v", err)
+	}
+}
+
+type failingGetReader struct {
+	client.Reader
+	err error
+}
+
+func (f failingGetReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return f.err
+}
+
+// TestValidateDefinitionLookupErrors pins the D8 message contract: a dangling
+// reference reports "does not exist" (never a trailing "<nil>" from
+// IgnoreNotFound), while a non-NotFound lookup failure surfaces the real error.
+func TestValidateDefinitionLookupErrors(t *testing.T) {
+	ctx := context.Background()
+	def, mcp, skill, _ := definitionFixtures()
+	v := &Validators{Reader: readerWith(t, mcp, skill)}
+
+	missingMCP := def.DeepCopy()
+	missingMCP.Spec.Tools[0].MCPRef.Name = "ghost"
+	err := v.validateDefinition(ctx, missingMCP)
+	if err == nil {
+		t.Fatal("missing MCPArtifact accepted")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "referenced MCPArtifact does not exist") || strings.Contains(msg, "<nil>") {
+		t.Fatalf("NotFound MCPArtifact message = %q, want does-not-exist without <nil>", msg)
+	}
+
+	broken := &Validators{Reader: failingGetReader{err: errors.New("forbidden reading MCPArtifacts")}}
+	err = broken.validateDefinition(ctx, def)
+	if err == nil {
+		t.Fatal("MCPArtifact lookup failure treated as success")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "referenced MCPArtifact lookup failed: forbidden reading MCPArtifacts") {
+		t.Fatalf("non-NotFound MCPArtifact message = %q, want lookup failure with underlying error", msg)
+	}
+
+	missingSkill := def.DeepCopy()
+	missingSkill.Spec.Skills[0].Ref.Name = "ghost"
+	if err := v.validateDefinition(ctx, missingSkill); err == nil ||
+		!strings.Contains(err.Error(), "referenced AgentSkill does not exist") || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("missing AgentSkill message = %v, want does-not-exist without <nil>", err)
+	}
+
+	missingPrompt := def.DeepCopy()
+	missingPrompt.Spec.Prompts = []agentsv1alpha1.PinnedRef{{Ref: agentsv1alpha1.ObjectDigestRef{Name: "ghost", Digest: pin}}}
+	if err := v.validateDefinition(ctx, missingPrompt); err == nil ||
+		!strings.Contains(err.Error(), "referenced AgentPrompt does not exist") || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("missing AgentPrompt message = %v, want does-not-exist without <nil>", err)
+	}
+
+	missingSub := def.DeepCopy()
+	missingSub.Spec.SubAgents = []agentsv1alpha1.SubAgentRef{{Name: "ghost"}}
+	if err := v.validateDefinition(ctx, missingSub); err == nil ||
+		!strings.Contains(err.Error(), `referenced AgentDefinition "ghost" does not exist`) || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("missing sub-agent message = %v, want does-not-exist without <nil>", err)
 	}
 }
 

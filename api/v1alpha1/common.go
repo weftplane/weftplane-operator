@@ -6,11 +6,12 @@ import (
 
 // Condition types (design-operator.md §4.0/§4.11). Each type has exactly one writer.
 const (
-	ConditionReady           = "Ready"
-	ConditionVerified        = "Verified"
-	ConditionPolicyCompliant = "PolicyCompliant"
-	ConditionPlaced          = "Placed"
-	ConditionSyncFailed      = "SyncFailed"
+	ConditionReady              = "Ready"
+	ConditionVerified           = "Verified"
+	ConditionPolicyCompliant    = "PolicyCompliant"
+	ConditionPlaced             = "Placed"
+	ConditionSyncFailed         = "SyncFailed"
+	ConditionLeaseRefreshFailed = "LeaseRefreshFailed"
 )
 
 // Finalizers.
@@ -33,6 +34,10 @@ const (
 	// on a §5.7 sandbox-materialized AgentDefinition (the definition itself
 	// is the CR spec, so the pin records what the run was admitted against).
 	AnnSandboxDigest = "annotations.weftplane.io/sandbox-digest"
+	// AnnRuntimeMaintained marks Secrets written by the operator's lease
+	// refresh loop; only those Secrets are excluded from the digest-set.
+	AnnRuntimeMaintained  = "weftplane.io/runtime-maintained"
+	RuntimeMaintainedTrue = "true"
 )
 
 // SecretShapePredicate is the published regex for secret-shaped keys in free-form

@@ -15,6 +15,6 @@ Please include: a description of the issue, steps to reproduce or a proof of con
 
 ## Scope notes
 
-- The Operator never reads Kubernetes Secrets (`secrets: none`, design-operator.md §7.1); reports involving secret exfiltration paths are high priority.
+- The Operator reads no user Kubernetes Secrets by default (`secrets: none`, design-operator.md §7.1). Two sanctioned, scoped exceptions exist: with `sandbox.enabled` the sandbox controller reads and copies run-scoped `wp-sbx-*` Secrets into sandbox namespaces; with `gatewayLease.enabled` the lease loop has write-only `create/update/patch` access to per-release `wp-gw-lease-*` Secrets and never reads them back. The chart mounts only infrastructure TLS material (webhook serving cert, registry CA, operator SPIFFE identity, Gateway internal CA) read-only. Reports involving secret exfiltration paths are high priority.
 - All artifact references are digest-pinned; mutable-tag resolution anywhere in the reconcile path is a vulnerability.
 - GitHub Actions in this repo are pinned to full commit SHAs; changes unpinned or to looser permissions warrant scrutiny.

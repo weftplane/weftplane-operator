@@ -14,6 +14,7 @@ import (
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
 	"github.com/weftplane/weftplane-operator/internal/adapter"
 	"github.com/weftplane/weftplane-operator/internal/agentcfg"
+	reconcilekit "github.com/weftplane/weftplane-operator/internal/reconcile"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,9 @@ type Options struct {
 	// RuntimeImage is the generic agent runtime image, name@sha256:..., which
 	// mounts /bundle and reads the rendered config.
 	RuntimeImage string
+	// GatewayEndpoint is the Gateway endpoint for provider Gateway profiles.
+	// Empty is legal at construction; Gateway profiles fail closed at render.
+	GatewayEndpoint string
 }
 
 // New validates Options and returns the adapter. Fail-closed: an unpinned
@@ -223,7 +227,7 @@ func (a *Adapter) renderUnit(u unit) ([]client.Object, error) {
 			Selector: &metav1.LabelSelector{MatchLabels: selectorLabels(u.Release, u.Suffix)},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: selectorLabels(u.Release, u.Suffix)},
-				Spec:       a.podSpec(u, base, env),
+				Spec:       a.podSpec(u, base, env, cfg.Model.Provider == "Gateway"),
 			},
 		},
 	}
@@ -266,19 +270,33 @@ func selectorLabels(r *agentsv1alpha1.AgentRelease, suffix string) map[string]st
 // references the env var name.
 func (a *Adapter) buildConfig(u unit) (cfg agentConfig, env []corev1.EnvVar, pulls []pullEntry, err error) {
 	def := u.Definition
+	profile := def.Spec.ModelProfile
 	cfg.Model = modelConfig{
-		Provider: def.Spec.ModelProfile.Provider,
-		Model:    def.Spec.ModelProfile.Model,
-		BaseURL:  def.Spec.ModelProfile.BaseURL,
-		Params:   def.Spec.ModelProfile.Parameters,
+		Provider: profile.Provider,
+		Model:    profile.Model,
+		BaseURL:  profile.BaseURL,
+		Params:   profile.Parameters,
 	}
-	if def.Spec.ModelProfile.APIKeySecretRef != nil {
+	if profile.Provider == "Gateway" {
+		endpoint := strings.TrimSpace(a.opts.GatewayEndpoint)
+		if endpoint == "" {
+			return cfg, env, pulls, &adapter.RenderError{Reason: reconcilekit.ReasonProviderUnsupported, Err: fmt.Errorf("provider Gateway requires the chart value adapters.customAgent.gatewayEndpoint, which is unset; the operator will not guess an endpoint (§5.3 rule 1)")}
+		}
+		if profile.APIKeySecretRef != nil {
+			return cfg, env, pulls, &adapter.RenderError{Reason: reconcilekit.ReasonProviderUnsupported, Err: fmt.Errorf("provider Gateway holds provider keys at the Gateway (D10); drop ModelProfile.apiKeySecretRef or declare the provider directly")}
+		}
+		if profile.BaseURL != "" {
+			return cfg, env, pulls, &adapter.RenderError{Reason: reconcilekit.ReasonProviderUnsupported, Err: fmt.Errorf("provider Gateway routes through the chart-configured gatewayEndpoint; ModelProfile.baseUrl would be silently dropped")}
+		}
+		cfg.Model.BaseURL = endpoint
+		env = append(env, corev1.EnvVar{Name: agentcfg.LeaseTokenFileEnv, Value: agentcfg.LeaseTokenPath})
+	} else if profile.APIKeySecretRef != nil {
 		cfg.Model.APIKeyEnv = "WP_API_KEY"
 		env = append(env, corev1.EnvVar{
 			Name: "WP_API_KEY",
 			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: def.Spec.ModelProfile.APIKeySecretRef.Name},
-				Key:                  def.Spec.ModelProfile.APIKeySecretRef.Key,
+				LocalObjectReference: corev1.LocalObjectReference{Name: profile.APIKeySecretRef.Name},
+				Key:                  profile.APIKeySecretRef.Key,
 			}},
 		})
 	}
@@ -426,7 +444,7 @@ func mcpConfig(m agentsv1alpha1.MCPArtifact, allowlist []string) (mcpServerConfi
 // config env, hardened securityContext, and automountServiceAccountToken:false
 // (rendered agents get no API token unless a future schema field expresses
 // the need).
-func (a *Adapter) podSpec(u unit, base string, env []corev1.EnvVar) corev1.PodSpec {
+func (a *Adapter) podSpec(u unit, base string, env []corev1.EnvVar, gateway bool) corev1.PodSpec {
 	rt := u.Release.Spec.Runtime
 	pod := corev1.PodSpec{
 		AutomountServiceAccountToken: boolPtr(false),
@@ -472,6 +490,15 @@ func (a *Adapter) podSpec(u unit, base string, env []corev1.EnvVar) corev1.PodSp
 			},
 			SecurityContext: containerSecurity(),
 		}},
+	}
+	if gateway {
+		leaseVolume := corev1.Volume{Name: "lease", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName: agentcfg.LeaseSecretName(u.Release.Name),
+			Items:      []corev1.KeyToPath{{Key: agentcfg.LeaseTokenKey, Path: agentcfg.LeaseTokenKey}},
+		}}}
+		pod.Volumes = append(pod.Volumes, leaseVolume)
+		pod.Containers[0].VolumeMounts = append(pod.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: "lease", MountPath: agentcfg.LeaseMountPath, ReadOnly: true})
 	}
 	if rt.ServiceAccountName != "" && rt.ServiceAccountName != "default" {
 		pod.ServiceAccountName = rt.ServiceAccountName

@@ -48,8 +48,14 @@ func main() {
 	var webhooks bool
 	var webhookCertDir string
 	var adaptersFlag string
+	var customAgentGatewayEndpoint string
 	var kagentHarness string
 	var kagentGatewayEndpoint string
+	var gatewayLeaseEndpoint string
+	var gatewayLeaseCluster string
+	var gatewayLeaseClientCert string
+	var gatewayLeaseClientKey string
+	var gatewayLeaseCA string
 	var registryHosts string
 	var watchNamespaces string
 	var sandboxEnabled bool
@@ -65,10 +71,21 @@ func main() {
 	// (an operator that cannot render pinned workloads must not start).
 	flag.StringVar(&pullerImage, "custom-agent-puller-image", "", "digest-pinned bundle-puller image, name@sha256:<64 hex> (required when the adapter is enabled)")
 	flag.StringVar(&runtimeImage, "custom-agent-runtime-image", "", "digest-pinned agent runtime image, name@sha256:<64 hex> (required when the adapter is enabled)")
+	// Empty keeps Gateway profiles fail-closed at render (§5.3 rule 1); legal
+	// to omit unless a release actually declares provider: Gateway.
+	flag.StringVar(&customAgentGatewayEndpoint, "custom-agent-gateway-endpoint", "", "weftplane Gateway endpoint for provider Gateway ModelProfiles in custom-agent releases (§4.2)")
 	flag.StringVar(&kagentHarness, "kagent-harness", "", "name of the chart-provided default kagent Harness (required with --adapters=kagent)")
 	// Empty keeps Gateway profiles fail-closed at render (§5.3 rule 1); legal
 	// to omit unless a release actually declares provider: Gateway.
 	flag.StringVar(&kagentGatewayEndpoint, "kagent-gateway-endpoint", "", "OpenAI-compatible weftplane Gateway endpoint for provider Gateway ModelProfiles (§4.2)")
+	// Gateway lease-refresh loop (§7.5): all flags are set together by the
+	// chart; leaving them empty keeps Gateway-provider releases fail-closed
+	// with LeaseRefreshFailed while their children still reconcile.
+	flag.StringVar(&gatewayLeaseEndpoint, "gateway-lease-endpoint", "", "Gateway internal mTLS endpoint for lease refresh (§7.5); requires all other --gateway-lease-* flags")
+	flag.StringVar(&gatewayLeaseCluster, "gateway-lease-cluster", "", "cluster segment of lease release_ref {cluster}/{namespace}/{name}")
+	flag.StringVar(&gatewayLeaseClientCert, "gateway-lease-client-cert", "", "operator SPIFFE client certificate file for Gateway mTLS")
+	flag.StringVar(&gatewayLeaseClientKey, "gateway-lease-client-key", "", "operator SPIFFE client private key file for Gateway mTLS")
+	flag.StringVar(&gatewayLeaseCA, "gateway-lease-ca", "", "Gateway internal CA bundle file for mTLS verification")
 	// F-op-3: bundle pulls are denied for any repository host outside this
 	// list; empty means no host policy is configured.
 	flag.StringVar(&registryHosts, "registry-allowed-hosts", "", "comma-separated registry hosts allowed for bundle pulls; empty allows any")
@@ -98,7 +115,11 @@ func main() {
 	}
 	var adapters []adapter.RuntimeAdapter
 	if enabled["custom-agent"] {
-		ca, err := customagent.New(customagent.Options{PullerImage: pullerImage, RuntimeImage: runtimeImage})
+		ca, err := customagent.New(customagent.Options{
+			PullerImage:     pullerImage,
+			RuntimeImage:    runtimeImage,
+			GatewayEndpoint: customAgentGatewayEndpoint,
+		})
 		if err != nil {
 			setupLog.Error(err, "custom-agent adapter images must be digest-pinned")
 			os.Exit(1)
@@ -152,12 +173,45 @@ func main() {
 	if len(allowedHosts) > 0 {
 		bundleOpts = append(bundleOpts, bundle.WithAllowedHosts(allowedHosts))
 	}
+	leaseFlags := []string{
+		strings.TrimSpace(gatewayLeaseEndpoint),
+		strings.TrimSpace(gatewayLeaseCluster),
+		strings.TrimSpace(gatewayLeaseClientCert),
+		strings.TrimSpace(gatewayLeaseClientKey),
+		strings.TrimSpace(gatewayLeaseCA),
+	}
+	var leaseRefresher controller.LeaseRefresher
+	leaseSet := 0
+	for _, v := range leaseFlags {
+		if v != "" {
+			leaseSet++
+		}
+	}
+	if leaseSet > 0 {
+		if leaseSet != len(leaseFlags) {
+			setupLog.Error(fmt.Errorf("gateway lease endpoint, cluster, client cert, client key, and CA must be set together"), "gateway lease flags")
+			os.Exit(1)
+		}
+		leaseClient, err := controller.NewGatewayLeaseClient(controller.GatewayLeaseConfig{
+			Endpoint:       leaseFlags[0],
+			ClusterName:    leaseFlags[1],
+			ClientCertFile: leaseFlags[2],
+			ClientKeyFile:  leaseFlags[3],
+			CAFile:         leaseFlags[4],
+		})
+		if err != nil {
+			setupLog.Error(err, "invalid gateway lease configuration")
+			os.Exit(1)
+		}
+		leaseRefresher = leaseClient
+	}
 	if err := (&controller.AgentReleaseReconciler{
 		Client:     mgr.GetClient(),
 		Scheme:     mgr.GetScheme(),
 		Registry:   registry,
 		Bundles:    bundle.New(bundleOpts...),
 		PolicyGate: policyGate,
+		Lease:      leaseRefresher,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "AgentRelease")
 		os.Exit(1)

@@ -44,7 +44,10 @@ type Placement struct {
 
 // AgentFleetSpec is the placement spec (§4.7).
 type AgentFleetSpec struct {
-	// ReleaseRef is the source AgentRelease (same namespace).
+	// ReleaseRef is the source AgentRelease. It resolves in the AgentFleet's own
+	// namespace by default, or in the namespace named by the AgentFleet metadata
+	// annotation `weftplane.io/release-namespace` when present and non-empty
+	// (Fleet validates it as a DNS-1123 label and fails closed when invalid).
 	ReleaseRef LocalObjectRef `json:"releaseRef"`
 	Placement  Placement      `json:"placement"`
 }

@@ -11,6 +11,7 @@ import (
 
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
 	"golang.org/x/sync/semaphore"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -77,6 +78,9 @@ func DigestSet(children []client.Object) (refs []agentsv1alpha1.ChildRef, set st
 	}
 	entries := make([]entry, 0, len(children))
 	for _, obj := range children {
+		if IsRuntimeMaintainedSecret(obj) {
+			continue
+		}
 		digest, err := ChildDigest(obj)
 		if err != nil {
 			return nil, "", err
@@ -114,4 +118,18 @@ func SortChildren(children []client.Object) {
 func gvkKey(obj client.Object) string {
 	gvk := obj.GetObjectKind().GroupVersionKind()
 	return gvk.String() + "/" + obj.GetNamespace() + "/" + obj.GetName()
+}
+
+// IsRuntimeMaintainedSecret reports whether obj is a Secret stamped by the
+// operator's lease refresh loop; its token values must not enter digest-sets.
+func IsRuntimeMaintainedSecret(obj client.Object) bool {
+	if obj == nil || obj.GetAnnotations()[agentsv1alpha1.AnnRuntimeMaintained] != agentsv1alpha1.RuntimeMaintainedTrue {
+		return false
+	}
+	gvk := obj.GetObjectKind().GroupVersionKind()
+	if gvk.Kind != "" {
+		return gvk.Group == "" && gvk.Kind == "Secret"
+	}
+	_, ok := obj.(*corev1.Secret)
+	return ok
 }

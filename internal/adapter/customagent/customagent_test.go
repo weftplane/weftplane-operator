@@ -3,6 +3,7 @@ package customagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -233,6 +234,117 @@ func TestSecretSafety(t *testing.T) {
 	}
 	if !strings.Contains(cfgJSON, "WP_MCP_WEATHER_0_AUTHORIZATION") {
 		t.Error("MCP header secret env name missing from config")
+	}
+}
+
+func TestGatewayProviderRendersLeaseMount(t *testing.T) {
+	const gw = "http://gateway.weftplane-system.svc:8080/v1"
+	a, err := New(Options{
+		PullerImage:     "ghcr.io/weftplane/bundle-puller@" + digestA,
+		RuntimeImage:    "ghcr.io/weftplane/agent-runtime@" + digestB,
+		GatewayEndpoint: gw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := fixture()
+	profile := agentsv1alpha1.ModelProfile{Provider: "Gateway", Model: "claude-haiku-5-5"}
+	in.Definition.Spec.ModelProfile = profile
+	in.SubDefinitions["sub-helper"].Spec.ModelProfile = profile
+	children, err := a.Define(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unitName := range []string{"wp-r1", "wp-r1-sub-sub-helper"} {
+		dep, ok := childByName(children, unitName).(*appsv1.Deployment)
+		if !ok {
+			t.Fatalf("%s Deployment not rendered", unitName)
+		}
+		var leaseVol *corev1.Volume
+		for i := range dep.Spec.Template.Spec.Volumes {
+			if dep.Spec.Template.Spec.Volumes[i].Name == "lease" {
+				leaseVol = &dep.Spec.Template.Spec.Volumes[i]
+			}
+		}
+		if leaseVol == nil || leaseVol.Secret == nil || leaseVol.Secret.SecretName != "wp-gw-lease-r1" {
+			t.Fatalf("%s lease volume = %+v", unitName, leaseVol)
+		}
+		mounted := false
+		for _, m := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
+			if m.Name == "lease" && m.MountPath == agentcfg.LeaseMountPath && m.ReadOnly {
+				mounted = true
+			}
+		}
+		if !mounted {
+			t.Errorf("%s container does not mount the lease Secret read-only at %s", unitName, agentcfg.LeaseMountPath)
+		}
+		foundEnv := false
+		for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "WP_API_KEY" {
+				t.Errorf("%s Gateway pod must not read a provider API key Secret", unitName)
+			}
+			if e.Name == agentcfg.LeaseTokenFileEnv {
+				foundEnv = true
+				if e.Value != agentcfg.LeaseTokenPath || e.ValueFrom != nil {
+					t.Errorf("%s %s env = %+v", unitName, agentcfg.LeaseTokenFileEnv, e)
+				}
+			}
+		}
+		if !foundEnv {
+			t.Errorf("%s missing %s env", unitName, agentcfg.LeaseTokenFileEnv)
+		}
+	}
+	cm := childByName(children, "wp-r1-cfg").(*corev1.ConfigMap)
+	var cfg agentcfg.Config
+	if err := json.Unmarshal([]byte(cm.Data["config.json"]), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.Provider != "Gateway" || cfg.Model.BaseURL != gw || cfg.Model.APIKeyEnv != "" {
+		t.Errorf("rendered model config = %+v", cfg.Model)
+	}
+	if strings.Contains(cm.Data["config.json"], "model-key") {
+		t.Error("Gateway config embeds a provider key Secret name")
+	}
+}
+
+func TestGatewayProviderFailClosed(t *testing.T) {
+	const gw = "http://gateway.weftplane-system.svc:8080/v1"
+	render := func(a *Adapter, mod func(*agentsv1alpha1.ModelProfile)) error {
+		profile := agentsv1alpha1.ModelProfile{Provider: "Gateway", Model: "m1"}
+		if mod != nil {
+			mod(&profile)
+		}
+		in := fixture()
+		in.Definition.Spec.ModelProfile = profile
+		in.SubDefinitions["sub-helper"].Spec.ModelProfile = profile
+		_, err := a.Define(context.Background(), in)
+		return err
+	}
+	providerUnsupported := func(err error) bool {
+		var re *adapter.RenderError
+		return errors.As(err, &re) && re.Reason == reconcile.ReasonProviderUnsupported
+	}
+
+	if err := render(testAdapter(t), nil); !providerUnsupported(err) {
+		t.Errorf("unset gatewayEndpoint err = %v, want ProviderUnsupported", err)
+	}
+	a, err := New(Options{
+		PullerImage:     "ghcr.io/weftplane/bundle-puller@" + digestA,
+		RuntimeImage:    "ghcr.io/weftplane/agent-runtime@" + digestB,
+		GatewayEndpoint: gw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := render(a, func(p *agentsv1alpha1.ModelProfile) {
+		p.APIKeySecretRef = &agentsv1alpha1.SecretKeyRef{Name: "k", Key: "key"}
+	}); !providerUnsupported(err) {
+		t.Errorf("Gateway + apiKeySecretRef err = %v, want ProviderUnsupported", err)
+	}
+	if err := render(a, func(p *agentsv1alpha1.ModelProfile) {
+		p.BaseURL = "https://elsewhere.example.com"
+	}); !providerUnsupported(err) {
+		t.Errorf("Gateway + baseUrl err = %v, want ProviderUnsupported", err)
 	}
 }
 

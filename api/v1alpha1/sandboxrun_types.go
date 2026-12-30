@@ -22,6 +22,11 @@ const FinalizerTeardown = "agents.weftplane.io/teardown"
 // the sandbox admission context (§5.3).
 const AnnSandbox = "weftplane.io/sandbox"
 
+// AnnReleaseDigest optionally carries the release revision content hash
+// (^sha256:[a-f0-9]{64}$) on a SandboxRun; materialized as WP_RELEASE_DIGEST
+// and a pod-template annotation for emitted telemetry (§4.12).
+const AnnReleaseDigest = "weftplane.release.digest"
+
 // AnnLeaseRevoked is stamped on the CR during teardown so Core can act on the
 // revocation even after the events have scrolled away (§5.6).
 const AnnLeaseRevoked = "agents.weftplane.io/lease-revoked"

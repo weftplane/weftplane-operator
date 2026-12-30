@@ -7,6 +7,11 @@ apiserver would hold the new caBundle while the pod still serves the old leaf
 delete the <name>-webhook-cert Secret, then upgrade/apply — the next render
 mints a fresh pair atomically. A rollback restores the stored pair.
 
+Each served resource gets two rules: the bare resource for CREATE/UPDATE and
+its status subresource for UPDATE, so status writes do not bypass the VWC.
+The handlers skip external referential reads on status writes (webhook.go
+isStatusWrite) and keep pure digest/fleet/DAG checks.
+
 1.0.2: the VWC ships as a REGULAR chart resource. The 1.0.1 post-install hook
 Job ran /bin/sh on a distroless kubectl image and could never start (wedging
 the release as `failed`), and the VWC it applied carried a pathless
@@ -29,6 +34,19 @@ modes. */}}
 {{- $svc := printf "%s-webhook.%s.svc" $name .Release.Namespace }}
 {{- $vwcName := printf "%s-validation.agents.weftplane.io" $name }}
 {{- $certSecretName := printf "%s-webhook-cert" $name }}
+{{- /* Namespace selector exclusions: namespaceExclude (when non-empty) and
+the release namespace, deduplicated so the default (both weftplane-system)
+renders one value. */}}
+{{- $nsExcludes := list }}
+{{- $rawExclude := .Values.webhook.namespaceExclude }}
+{{- if and $rawExclude (ne (kindOf $rawExclude) "invalid") }}
+{{- $nsExclude := trim (toString $rawExclude) }}
+{{- if $nsExclude }}
+{{- $nsExcludes = append $nsExcludes $nsExclude }}
+{{- end }}
+{{- end }}
+{{- $nsExcludes = append $nsExcludes .Release.Namespace }}
+{{- $nsExcludes = uniq $nsExcludes }}
 {{- $prev := lookup "v1" "Secret" .Release.Namespace $certSecretName }}
 {{- $tlsCrt := "" }}
 {{- $tlsKey := "" }}
@@ -133,13 +151,19 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values:
-            - {{ $.Values.webhook.namespaceExclude | quote }}
-            - {{ $.Release.Namespace | quote }}
+            {{- range $excl := $nsExcludes }}
+            - {{ $excl | quote }}
+            {{- end }}
     rules:
       - apiGroups: ["agents.weftplane.io"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["{{ $r.plural }}"]
+        scope: {{ $crdScope }}
+      - apiGroups: ["agents.weftplane.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: ["{{ $r.plural }}/status"]
         scope: {{ $crdScope }}
   {{- end }}
 {{- end }}

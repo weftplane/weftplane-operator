@@ -7,6 +7,7 @@
 package agentruntime
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,37 +16,35 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/weftplane/weftplane-operator/internal/agentcfg"
 )
 
-// leaseTokenPath is the design-operator.md §7.5 lease mount; the token reader lands with the
-// operator-owned lease-refresh loop.
-const (
-	leaseTokenPath = "/var/run/wfp/lease/token"
-	maxRequestBody = 1 << 20
-)
+// maxRequestBody caps the JSON-RPC request body.
+const maxRequestBody = 1 << 20
 
 // Server serves the A2A surface for one agent unit.
 type Server struct {
 	cfg   agentcfg.Config
 	tasks map[string]Task
 
-	mu    sync.Mutex
-	now   func() time.Time
-	newID func() string
+	mu        sync.Mutex
+	now       func() time.Time
+	newID     func() string
+	tokenPath func() string
+	client    *http.Client
 }
 
 // New returns a Server for cfg.
 func New(cfg agentcfg.Config) *Server {
 	return &Server{
-		cfg:   cfg,
-		tasks: make(map[string]Task),
-		now:   time.Now,
-		newID: cryptoRandID,
+		cfg:    cfg,
+		tasks:  make(map[string]Task),
+		now:    time.Now,
+		newID:  cryptoRandID,
+		client: defaultGatewayClient(),
 	}
 }
 
@@ -104,7 +103,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	result, rerr := s.dispatch(req)
+	result, rerr := s.dispatch(r.Context(), req)
 	writeRPCStatus(w, http.StatusOK, req.ID, result, rerr)
 }
 
@@ -117,10 +116,12 @@ func writeRPCStatus(w http.ResponseWriter, status int, id json.RawMessage, resul
 	_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", ID: id, Result: result, Error: rerr})
 }
 
-func (s *Server) dispatch(req rpcRequest) (any, *rpcError) {
+func (s *Server) dispatch(ctx context.Context, req rpcRequest) (any, *rpcError) {
 	switch req.Method {
 	case "message/send":
-		return s.messageSend(req.Params)
+		return s.messageSend(ctx, req.Params)
+	case "eval/invoke":
+		return s.evalInvoke(ctx, req.Params)
 	case "tasks/get":
 		return s.tasksGet(req.Params)
 	case "tasks/cancel":
@@ -139,9 +140,8 @@ func (s *Server) dispatch(req rpcRequest) (any, *rpcError) {
 
 // messageSend creates the task, runs one agent turn synchronously, and
 // returns the final task. A turn with no egress path fails closed with the
-// named reason — the correct v0.1 empty state — rather than wedging
-// the task in "working".
-func (s *Server) messageSend(params json.RawMessage) (any, *rpcError) {
+// named reason rather than wedging the task in "working".
+func (s *Server) messageSend(ctx context.Context, params json.RawMessage) (any, *rpcError) {
 	var p struct {
 		Message *Message `json:"message"`
 	}
@@ -164,8 +164,14 @@ func (s *Server) messageSend(params json.RawMessage) (any, *rpcError) {
 		History:   []Message{*p.Message},
 		Kind:      "task",
 	}
-	if err := s.runTurn(); err != nil {
+	reply, err := s.runTurn(ctx, task)
+	if err != nil {
 		task.Status = TaskStatus{State: TaskStateFailed, Message: s.agentMessage(task, err.Error()), Timestamp: s.now().UTC().Format(time.RFC3339)}
+	} else {
+		task.Status = TaskStatus{State: TaskStateCompleted, Message: reply, Timestamp: s.now().UTC().Format(time.RFC3339)}
+		if reply != nil {
+			task.History = append(task.History, *reply)
+		}
 	}
 	s.mu.Lock()
 	s.tasks[task.ID] = task
@@ -173,15 +179,14 @@ func (s *Server) messageSend(params json.RawMessage) (any, *rpcError) {
 	return task, nil
 }
 
-// runTurn performs one model turn through the Gateway. v0.1: the lease loop
-// has not landed, so there is never a usable token — every turn fails closed
-// with the named reason (fail-closed posture: no token, no egress, no direct
-// provider dial). The real dial lands with the lease loop.
-func (s *Server) runTurn() error {
-	if _, err := os.Stat(leaseTokenPath); err == nil {
-		return errors.New("model egress unavailable: gateway endpoint is not configured in this runtime version")
+// runTurn performs one model turn through the Gateway using the mounted lease
+// token. Non-Gateway providers fail closed: no direct provider dial from the
+// runtime.
+func (s *Server) runTurn(ctx context.Context, task Task) (*Message, error) {
+	if s.cfg.Model.Provider != "Gateway" {
+		return nil, errors.New("model egress unavailable: only provider Gateway is supported by this runtime")
 	}
-	return fmt.Errorf("model egress unavailable: no gateway lease token at %s (lease loop pending)", leaseTokenPath)
+	return s.runTurnGateway(ctx, task)
 }
 
 func (s *Server) agentMessage(task Task, text string) *Message {

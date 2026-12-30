@@ -176,6 +176,15 @@ func TestSandboxValidateSpecRefusals(t *testing.T) {
 		{"wrong name prefix", func(cr *agentsv1alpha1.SandboxRun) { cr.Name = "run-123" }, ReasonSandboxDefinitionInvalid},
 		{"empty workspace", func(cr *agentsv1alpha1.SandboxRun) { cr.Spec.Workspace = "" }, ReasonSandboxDefinitionInvalid},
 		{"missing sandbox annotation", func(cr *agentsv1alpha1.SandboxRun) { cr.Annotations = nil }, ReasonSandboxDefinitionInvalid},
+		{"invalid release digest", func(cr *agentsv1alpha1.SandboxRun) {
+			cr.Annotations[agentsv1alpha1.AnnReleaseDigest] = "sha256:XYZ"
+		}, ReasonSandboxDefinitionInvalid},
+		{"uppercase release digest", func(cr *agentsv1alpha1.SandboxRun) {
+			cr.Annotations[agentsv1alpha1.AnnReleaseDigest] = "sha256:" + strings.Repeat("A", 64)
+		}, ReasonSandboxDefinitionInvalid},
+		{"release digest wrong algorithm", func(cr *agentsv1alpha1.SandboxRun) {
+			cr.Annotations[agentsv1alpha1.AnnReleaseDigest] = "sha512:" + strings.Repeat("a", 64)
+		}, ReasonSandboxDefinitionInvalid},
 		{"digest mismatch", func(cr *agentsv1alpha1.SandboxRun) { cr.Spec.DefinitionDigest = testRefDigest }, "DigestMismatch"},
 		{"over-limit definition", func(cr *agentsv1alpha1.SandboxRun) {
 			over := []byte(`{"k":"` + strings.Repeat("a", SandboxMaxDefinitionBytes) + `"}`)
@@ -240,6 +249,11 @@ func TestSandboxValidateSpecRefusals(t *testing.T) {
 
 	if reason, err := validateSandboxSpec(validSandboxCR()); reason != "" || err != nil {
 		t.Fatalf("valid CR refused: reason=%q err=%v", reason, err)
+	}
+	withDigest := validSandboxCR()
+	withDigest.Annotations[agentsv1alpha1.AnnReleaseDigest] = "sha256:" + strings.Repeat("a", 64)
+	if reason, err := validateSandboxSpec(withDigest); reason != "" || err != nil {
+		t.Fatalf("valid release digest refused: reason=%q err=%v", reason, err)
 	}
 }
 
@@ -376,6 +390,54 @@ func TestSandboxMaterializesDefinitionCR(t *testing.T) {
 		if defCR.Labels[k] != want {
 			t.Fatalf("label %s = %q, want %q", k, defCR.Labels[k], want)
 		}
+	}
+}
+
+func TestSandboxReconcileRefusesInvalidReleaseDigest(t *testing.T) {
+	r, h := newSandboxHarness(t, func(cr *agentsv1alpha1.SandboxRun) {
+		cr.Annotations[agentsv1alpha1.AnnReleaseDigest] = "sha256:not-hex"
+	})
+	ctx := context.Background()
+	if _, err := r.Reconcile(ctx, h.req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	cond := sandboxCondition(t, h.client, agentsv1alpha1.ConditionProvisioned)
+	if cond.Status != metav1.ConditionFalse || cond.Reason != ReasonSandboxDefinitionInvalid {
+		t.Fatalf("want %s/False, got %s/%s", ReasonSandboxDefinitionInvalid, cond.Reason, cond.Status)
+	}
+	if err := h.client.Get(ctx, types.NamespacedName{Name: sandboxNamespaceName(sandboxTestRunID)}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("namespace created despite invalid release digest: %v", err)
+	}
+}
+
+func TestSandboxReleaseDigestPropagatesToDeployment(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("c", 64)
+	r, h := newSandboxHarness(t, func(cr *agentsv1alpha1.SandboxRun) {
+		cr.Annotations[agentsv1alpha1.AnnReleaseDigest] = digest
+	})
+	ctx := context.Background()
+	if _, err := r.Reconcile(ctx, h.req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	dep := &appsv1.Deployment{}
+	nsName := sandboxNamespaceName(sandboxTestRunID)
+	if err := h.client.Get(ctx, types.NamespacedName{Namespace: nsName, Name: sandboxUnitName(sandboxTestRunID)}, dep); err != nil {
+		t.Fatalf("deployment missing: %v", err)
+	}
+	if got := dep.Spec.Template.Annotations[agentsv1alpha1.AnnReleaseDigest]; got != digest {
+		t.Fatalf("pod template annotation = %q, want %q", got, digest)
+	}
+	found := false
+	for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == SandboxReleaseDigestEnv {
+			found = true
+			if e.Value != digest {
+				t.Fatalf("%s = %q, want %q", SandboxReleaseDigestEnv, e.Value, digest)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("%s env missing", SandboxReleaseDigestEnv)
 	}
 }
 
@@ -609,8 +671,26 @@ func TestSandboxNetworkPolicyShape(t *testing.T) {
 	if withLens.Spec.Egress[1].To[0].NamespaceSelector.MatchLabels["weftplane.io/lens-ingest"] != "true" {
 		t.Fatalf("lens selector: %v", withLens.Spec.Egress[1].To[0].NamespaceSelector)
 	}
-	if len(withLens.Spec.Ingress) != 1 || withLens.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels["weftplane.io/studio"] != "true" {
+	if len(withLens.Spec.Ingress) != 1 || len(withLens.Spec.Ingress[0].From) != 1 {
 		t.Fatalf("ingress: %v", withLens.Spec.Ingress)
+	}
+	peer := withLens.Spec.Ingress[0].From[0]
+	if peer.NamespaceSelector == nil || len(peer.NamespaceSelector.MatchLabels) != 0 || len(peer.NamespaceSelector.MatchExpressions) != 0 {
+		t.Fatalf("studio ingress namespaceSelector must be empty (all namespaces): %+v", peer.NamespaceSelector)
+	}
+	if peer.PodSelector == nil || peer.PodSelector.MatchLabels["weftplane.io/studio"] != "true" || len(peer.PodSelector.MatchLabels) != 1 {
+		t.Fatalf("studio ingress podSelector: %+v", peer.PodSelector)
+	}
+	peerJSON, err := json.Marshal(peer)
+	if err != nil {
+		t.Fatalf("marshal ingress peer: %v", err)
+	}
+	if !strings.Contains(string(peerJSON), `"namespaceSelector":{}`) || !strings.Contains(string(peerJSON), `"podSelector":{"matchLabels":{"weftplane.io/studio":"true"}}`) {
+		t.Fatalf("studio ingress peer JSON = %s", peerJSON)
+	}
+	ports := withLens.Spec.Ingress[0].Ports
+	if len(ports) != 1 || ports[0].Protocol == nil || *ports[0].Protocol != corev1.ProtocolTCP || ports[0].Port == nil || ports[0].Port.IntVal != sandboxContainerPort || ports[0].Port.StrVal != "" {
+		t.Fatalf("studio ingress port restriction = %+v, want TCP/%d", ports, sandboxContainerPort)
 	}
 	if len(withLens.Spec.PolicyTypes) != 2 {
 		t.Fatalf("policy types: %v", withLens.Spec.PolicyTypes)
@@ -643,7 +723,7 @@ func TestSandboxDeploymentShape(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	res := agentsv1alpha1.SandboxResource{CPU: "4", Memory: "8Gi", Pods: 10}
-	dep, err := sandboxDeployment(sandboxTestRunID, "ghcr.io/x/runtime@sha256:"+strings.Repeat("a", 64), "wp-sbx-lease", res, cfg)
+	dep, err := sandboxDeployment(sandboxTestRunID, "ghcr.io/x/runtime@sha256:"+strings.Repeat("a", 64), "wp-sbx-lease", res, cfg, "")
 	if err != nil {
 		t.Fatalf("deployment: %v", err)
 	}
@@ -683,6 +763,14 @@ func TestSandboxDeploymentShape(t *testing.T) {
 	if !foundLeaseEnv || !foundFileEnv || !foundRunIDEnv {
 		t.Fatalf("env missing: lease=%v file=%v runid=%v", foundLeaseEnv, foundFileEnv, foundRunIDEnv)
 	}
+	for _, e := range pod.Containers[0].Env {
+		if e.Name == SandboxReleaseDigestEnv {
+			t.Fatalf("release digest env present without annotation: %+v", e)
+		}
+	}
+	if _, ok := dep.Spec.Template.Annotations[agentsv1alpha1.AnnReleaseDigest]; ok {
+		t.Fatalf("release digest pod annotation present without annotation")
+	}
 	if pod.Containers[0].Resources.Requests.Cpu().String() != "4" || pod.Containers[0].Resources.Limits.Memory().String() != "8Gi" {
 		t.Fatalf("container resources: %+v", pod.Containers[0].Resources)
 	}
@@ -693,6 +781,24 @@ func TestSandboxDeploymentShape(t *testing.T) {
 	svc := sandboxService(sandboxTestRunID)
 	if svc.Spec.Type != corev1.ServiceTypeClusterIP || svc.Spec.Ports[0].TargetPort.IntVal != sandboxContainerPort {
 		t.Fatalf("eval endpoint service: %+v", svc.Spec)
+	}
+
+	digest := "sha256:" + strings.Repeat("b", 64)
+	dep, err = sandboxDeployment(sandboxTestRunID, "ghcr.io/x/runtime@sha256:"+strings.Repeat("a", 64), "wp-sbx-lease", res, cfg, digest)
+	if err != nil {
+		t.Fatalf("deployment with digest: %v", err)
+	}
+	var gotDigestEnv string
+	for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == SandboxReleaseDigestEnv {
+			gotDigestEnv = e.Value
+		}
+	}
+	if gotDigestEnv != digest {
+		t.Fatalf("%s = %q, want %q", SandboxReleaseDigestEnv, gotDigestEnv, digest)
+	}
+	if got := dep.Spec.Template.Annotations[agentsv1alpha1.AnnReleaseDigest]; got != digest {
+		t.Fatalf("pod annotation %s = %q, want %q", agentsv1alpha1.AnnReleaseDigest, got, digest)
 	}
 }
 

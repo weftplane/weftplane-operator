@@ -65,18 +65,47 @@ func invalid(kind, name string, errs field.ErrorList) error {
 	return apierrors.NewInvalid(schema.GroupKind{Group: agentGroup, Kind: kind}, name, errs)
 }
 
+// lookupMessage formats a referential lookup failure. NotFound is the
+// actionable dangling-reference case; any other error (RBAC, transport) must
+// surface verbatim rather than collapse to "does not exist".
+func lookupMessage(kind, subject string, err error) string {
+	ref := kind
+	if subject != "" {
+		ref = fmt.Sprintf("%s %q", kind, subject)
+	}
+	if apierrors.IsNotFound(err) {
+		return fmt.Sprintf("referenced %s does not exist", ref)
+	}
+	return fmt.Sprintf("referenced %s lookup failed: %v", ref, err)
+}
+
+// isStatusWrite reports whether admission is for a */status subresource
+// update. Status writes skip external referential reads so controllers can
+// persist failure status after the referenced objects disappear.
+func isStatusWrite(ctx context.Context) bool {
+	req, err := admission.RequestFromContext(ctx)
+	return err == nil && req.SubResource == "status"
+}
+
 // validateRelease covers C2 rows 1-2 for AgentRelease: annotation required,
 // formatted, equal to spec.artifact.digest; ServiceAccountName resolves
 // in-namespace (§7.1 webhook check — secrets are never checked);
 // and the fleet-revision monotonicity rule (old is nil on CREATE).
+//
+// Status-subresource writes skip the digest/annotation checks (a legacy object
+// with a stale pin must still be able to persist controller status) and the
+// external ServiceAccount lookup, while retaining fleet-revision checks.
 func (v *Validators) validateRelease(ctx context.Context, old, r *agentsv1alpha1.AgentRelease) error {
 	var errs field.ErrorList
-	if e := digestAnnotation(r.Annotations, r.Spec.Artifact.Digest,
-		field.NewPath("metadata").Key("annotations")); e != nil {
-		errs = append(errs, e)
+	statusWrite := isStatusWrite(ctx)
+	if !statusWrite {
+		if e := digestAnnotation(r.Annotations, r.Spec.Artifact.Digest,
+			field.NewPath("metadata").Key("annotations")); e != nil {
+			errs = append(errs, e)
+		}
 	}
 	fleetRevisionCheck(old, r, &errs)
-	if sa := r.Spec.Runtime.ServiceAccountName; sa != "" {
+	if sa := r.Spec.Runtime.ServiceAccountName; sa != "" && !statusWrite {
 		if err := v.Reader.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: sa}, &corev1.ServiceAccount{}); err != nil {
 			errs = append(errs, field.Invalid(field.NewPath("spec", "runtime", "serviceAccountName"), sa,
 				fmt.Sprintf("must resolve to an existing ServiceAccount in-namespace: %v", err)))
@@ -204,7 +233,7 @@ const sandboxNamespacePrefix = "wp-sbx-"
 // DigestMismatch gate is their validation — the namespace-shape check here
 // would otherwise refuse every provisioning run.
 func (v *Validators) validateDefinition(ctx context.Context, d *agentsv1alpha1.AgentDefinition) error {
-	if strings.HasPrefix(d.Namespace, sandboxNamespacePrefix) {
+	if strings.HasPrefix(d.Namespace, sandboxNamespacePrefix) || isStatusWrite(ctx) {
 		return nil
 	}
 	var errs field.ErrorList
@@ -214,7 +243,7 @@ func (v *Validators) validateDefinition(ctx context.Context, d *agentsv1alpha1.A
 		m := &agentsv1alpha1.MCPArtifact{}
 		if err := v.Reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: tr.MCPRef.Name}, m); err != nil {
 			errs = append(errs, field.Invalid(toolsPath.Index(i).Child("mcpRef", "name"), tr.MCPRef.Name,
-				fmt.Sprintf("referenced MCPArtifact does not exist: %v", client.IgnoreNotFound(err))))
+				lookupMessage("MCPArtifact", "", err)))
 			continue
 		}
 		exposed := map[string]bool{}
@@ -259,7 +288,7 @@ func (v *Validators) pinnedDigest(ctx context.Context, ns, kind string, pr agent
 	case "AgentSkill":
 		obj := &agentsv1alpha1.AgentSkill{}
 		if err := v.Reader.Get(ctx, key, obj); err != nil {
-			return field.Invalid(path, pr.Ref.Name, fmt.Sprintf("referenced AgentSkill does not exist: %v", client.IgnoreNotFound(err)))
+			return field.Invalid(path, pr.Ref.Name, lookupMessage("AgentSkill", "", err))
 		}
 		if art := obj.Spec.Source.Artifact; art != nil {
 			if pr.Ref.Digest != art.Digest {
@@ -273,7 +302,7 @@ func (v *Validators) pinnedDigest(ctx context.Context, ns, kind string, pr agent
 	case "AgentPrompt":
 		obj := &agentsv1alpha1.AgentPrompt{}
 		if err := v.Reader.Get(ctx, key, obj); err != nil {
-			return field.Invalid(path, pr.Ref.Name, fmt.Sprintf("referenced AgentPrompt does not exist: %v", client.IgnoreNotFound(err)))
+			return field.Invalid(path, pr.Ref.Name, lookupMessage("AgentPrompt", "", err))
 		}
 		if art := obj.Spec.Source.Artifact; art != nil {
 			if pr.Ref.Digest != art.Digest {
@@ -307,8 +336,7 @@ func (v *Validators) checkSubGraph(ctx context.Context, ns, name, root string, p
 		}
 		sub := &agentsv1alpha1.AgentDefinition{}
 		if err := v.Reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: cur}, sub); err != nil {
-			return field.Invalid(path, name,
-				fmt.Sprintf("referenced AgentDefinition %q does not exist: %v", cur, client.IgnoreNotFound(err)))
+			return field.Invalid(path, name, lookupMessage("AgentDefinition", cur, err))
 		}
 		for _, next := range sub.Spec.SubAgents {
 			stack = append(stack, next.Name)

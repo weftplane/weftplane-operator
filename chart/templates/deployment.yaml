@@ -15,6 +15,26 @@
 {{- fail "sandbox.enabled requires adapters.customAgent.runtimeImage to be a digest-pinned name@sha256:<64 hex> (the ONE shared agent runtime pin)" }}
 {{- end }}
 {{- end }}
+{{- if .Values.gatewayLease.enabled }}
+{{- if not (regexMatch "^https://[^[:space:]?#]+$" (.Values.gatewayLease.endpoint | toString)) }}
+{{- fail "gatewayLease.endpoint must be an https URL without query or fragment when gatewayLease.enabled is true" }}
+{{- end }}
+{{- if eq (trim (toString .Values.gatewayLease.clusterName)) "" }}
+{{- fail "gatewayLease.clusterName must be non-empty when gatewayLease.enabled is true" }}
+{{- end }}
+{{- if eq (trim (toString .Values.gatewayLease.clientSecret)) "" }}
+{{- fail "gatewayLease.clientSecret is required when gatewayLease.enabled is true" }}
+{{- end }}
+{{- if or (eq (trim (toString .Values.gatewayLease.clientCertKey)) "") (eq (trim (toString .Values.gatewayLease.clientKeyKey)) "") }}
+{{- fail "gatewayLease.clientCertKey and clientKeyKey must be non-empty when gatewayLease.enabled is true" }}
+{{- end }}
+{{- if eq (trim (toString .Values.gatewayLease.caSecret)) "" }}
+{{- fail "gatewayLease.caSecret is required when gatewayLease.enabled is true" }}
+{{- end }}
+{{- if eq (trim (toString .Values.gatewayLease.caKey)) "" }}
+{{- fail "gatewayLease.caKey must be non-empty when gatewayLease.enabled is true" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -68,6 +88,9 @@ spec:
             {{- if .Values.adapters.customAgent.enabled }}
             - --custom-agent-puller-image={{ .Values.adapters.customAgent.pullerImage }}
             - --custom-agent-runtime-image={{ .Values.adapters.customAgent.runtimeImage }}
+            {{- with .Values.adapters.customAgent.gatewayEndpoint }}
+            - --custom-agent-gateway-endpoint={{ . }}
+            {{- end }}
             {{- end }}
             {{- if .Values.adapters.kagent.enabled }}
             {{- if eq (toString .Values.adapters.kagent.harnessName) "" }}
@@ -89,6 +112,13 @@ spec:
             {{- end }}
             {{- with .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," . }}
+            {{- end }}
+            {{- if .Values.gatewayLease.enabled }}
+            - --gateway-lease-endpoint={{ .Values.gatewayLease.endpoint }}
+            - --gateway-lease-cluster={{ .Values.gatewayLease.clusterName }}
+            - --gateway-lease-client-cert=/etc/wp-gateway-lease/client/{{ .Values.gatewayLease.clientCertKey }}
+            - --gateway-lease-client-key=/etc/wp-gateway-lease/client/{{ .Values.gatewayLease.clientKeyKey }}
+            - --gateway-lease-ca=/etc/wp-gateway-lease/ca/{{ .Values.gatewayLease.caKey }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhooks
@@ -131,13 +161,20 @@ spec:
               mountPath: /etc/wp-ca
               readOnly: true
             {{- end }}
+            {{- if .Values.gatewayLease.enabled }}
+            - name: gateway-lease-client
+              mountPath: /etc/wp-gateway-lease/client
+              readOnly: true
+            - name: gateway-lease-ca
+              mountPath: /etc/wp-gateway-lease/ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
         {{- if .Values.webhook.enabled }}
-        # The serving-cert Secret is infra TLS per §7.2, not secret
-        # material (secrets: none, §7.1, still holds — no user Secret is
-        # ever read or mounted).
+        # The serving-cert Secret is infra TLS per §7.2, not user secret
+        # material; the operator reads no user Secrets (§7.1).
         - name: webhook-cert
           secret:
             secretName: {{ include "weftplane-operator.fullname" . }}-webhook-cert
@@ -148,4 +185,23 @@ spec:
         - name: registry-ca
           secret:
             secretName: {{ .Values.registry.caSecret }}
+        {{- end }}
+        {{- if .Values.gatewayLease.enabled }}
+        # Operator SPIFFE identity + Gateway internal CA (infra TLS material,
+        # never user Secrets; lease tokens live in wp-gw-lease-* Secrets the
+        # operator writes but never reads back).
+        - name: gateway-lease-client
+          secret:
+            secretName: {{ .Values.gatewayLease.clientSecret }}
+            items:
+              - key: {{ .Values.gatewayLease.clientCertKey }}
+                path: {{ .Values.gatewayLease.clientCertKey }}
+              - key: {{ .Values.gatewayLease.clientKeyKey }}
+                path: {{ .Values.gatewayLease.clientKeyKey }}
+        - name: gateway-lease-ca
+          secret:
+            secretName: {{ .Values.gatewayLease.caSecret }}
+            items:
+              - key: {{ .Values.gatewayLease.caKey }}
+                path: {{ .Values.gatewayLease.caKey }}
         {{- end }}

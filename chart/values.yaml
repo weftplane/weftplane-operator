@@ -52,6 +52,12 @@ adapters:
     enabled: false
     pullerImage: ""
     runtimeImage: ""
+    # -- weftplane Gateway endpoint for provider: Gateway ModelProfiles
+    # (§4.2, §5.3 rule 1). Empty is legal and fail-closes any Gateway profile
+    # at render (ReasonProviderUnsupported); non-empty mounts the release's
+    # lease Secret read-only at /var/run/wfp/lease and sets
+    # WFP_GATEWAY_TOKEN_FILE for the runtime. Provider keys stay at the Gateway.
+    gatewayEndpoint: ""
   kagent:
     enabled: false
     # -- Harness (api.kagent.dev/v1alpha3) rendered in the release namespace and
@@ -98,10 +104,11 @@ adapters:
       # start empty and add nothing until a concrete need.
       env: []
 
-# SandboxRun adoption (OQ-studio-02, design-studio.md §5). The sandbox lane
-# is cluster-scoped ONLY: the controller creates/deletes wp-sbx-* namespaces,
-# so enabling it with watchNamespaces set fails the render. The runtime image
-# is the ONE shared agent runtime pin (adapters.customAgent.runtimeImage).
+# SandboxRun adoption (OQ-studio-02, design-studio.md §5). The SandboxRun CRD
+# is namespaced, but the controller runs cluster-scoped ONLY (cluster-scoped
+# watch; it creates/deletes wp-sbx-* namespaces), so enabling it with
+# watchNamespaces set fails the render. The runtime image is the ONE shared
+# agent runtime pin (adapters.customAgent.runtimeImage).
 # gatewayEndpoint is the OpenAI-compatible weftplane Gateway endpoint the
 # sandbox agent's model/MCP egress presents the run lease against — the same
 # value as adapters.kagent.gatewayEndpoint for platform installs; EMPTY
@@ -109,6 +116,25 @@ adapters:
 sandbox:
   enabled: false
   gatewayEndpoint: ""
+
+# §7.5 operator-owned Gateway lease-refresh loop. Disabled (default) leaves
+# Gateway-provider releases fail-closed (LeaseRefreshFailed; their rendered
+# children still apply) and grants no Secret writes. Enabling REQUIRES the
+# external operator mTLS identity (`sa/operator`, platform CA) in
+# gatewayLease.clientSecret and the Gateway internal CA bundle in caSecret:
+# the chart mounts them read-only at /etc/wp-gateway-lease/{client,ca} and
+# passes --gateway-lease-* flags. The loop writes only per-release
+# wp-gw-lease-<release> Secrets stamped weftplane.io/runtime-maintained=true
+# and never reads Secret content back.
+gatewayLease:
+  enabled: false
+  endpoint: ""        # https URL of the Gateway internal Connect surface (:9443)
+  clusterName: ""     # cluster segment of release_ref {cluster}/{namespace}/{name}
+  clientSecret: ""    # Secret in the release namespace with the operator SPIFFE cert/key
+  clientCertKey: tls.crt
+  clientKeyKey: tls.key
+  caSecret: ""        # Secret in the release namespace with the Gateway internal CA bundle
+  caKey: ca.crt
 
 # Registry hosts from which agent bundle pulls (§5.2) are allowed.
 # Empty means no host policy is configured. Each entry is a host or host:port
@@ -158,7 +184,8 @@ webhook:
   # §3.4 posture; Ignore weakens admission to best-effort.
   failurePolicy: Fail
   # Self-install deadlock avoidance (§3.4 rule 4): the release namespace is
-  # always excluded from the VWC namespaceSelector in addition to this value.
+  # always excluded from the VWC namespaceSelector in addition to this value;
+  # empty omits the extra entry and duplicates are collapsed.
   namespaceExclude: weftplane-system
   certValidityDays: 365
   # (1.0.1's webhook.kubectlImage is gone with the hook Job that consumed it;

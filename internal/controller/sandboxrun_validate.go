@@ -61,15 +61,20 @@ const (
 
 	// SandboxLeaseFileEnv names the env var pointing the runtime at the
 	// lease file; SandboxRunIDEnv stamps §4.6's weftplane.sandbox.run_id
-	// identity on emitted telemetry.
-	SandboxLeaseFileEnv = "WP_LEASE_FILE"
-	SandboxRunIDEnv     = "WP_SANDBOX_RUN_ID"
+	// identity on emitted telemetry; SandboxReleaseDigestEnv carries the
+	// optional release revision content hash for telemetry stamping.
+	SandboxLeaseFileEnv     = "WP_LEASE_FILE"
+	SandboxRunIDEnv         = "WP_SANDBOX_RUN_ID"
+	SandboxReleaseDigestEnv = "WP_RELEASE_DIGEST"
 )
 
 // runIDShape is the RFC 1123 DNS-label bound: the runId becomes wp-sbx-<runId>
 // and sbx-<runId>, and derived names must stay DNS-label clean (studio
 // composer bounds them to the 63-char label length).
 var runIDShape = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// releaseDigestShape is the optional C9 release digest annotation carrier.
+var releaseDigestShape = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 // sandboxRunID extracts the runId from the CR name (sbx-<runId>).
 func sandboxRunID(crName string) (string, error) {
@@ -155,6 +160,9 @@ func validateSandboxSpec(cr *agentsv1alpha1.SandboxRun) (string, error) {
 	}
 	if cr.Annotations[agentsv1alpha1.AnnSandbox] != "true" {
 		return ReasonSandboxDefinitionInvalid, fmt.Errorf("annotation %s must be \"true\"", agentsv1alpha1.AnnSandbox)
+	}
+	if digest, ok := cr.Annotations[agentsv1alpha1.AnnReleaseDigest]; ok && !releaseDigestShape.MatchString(digest) {
+		return ReasonSandboxDefinitionInvalid, fmt.Errorf("annotation %s must match ^sha256:[a-f0-9]{64}$", agentsv1alpha1.AnnReleaseDigest)
 	}
 	def, err := canonicalSandboxDefinition(cr.Spec.Definition.Raw)
 	if err != nil {

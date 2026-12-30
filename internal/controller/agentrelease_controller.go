@@ -14,6 +14,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +43,9 @@ type AgentReleaseReconciler struct {
 	// blocks regardless of this flag.
 	PolicyGate bool
 	Recorder   record.EventRecorder
+	// Lease refreshes per-release gateway tokens; nil fails closed for
+	// Gateway-provider releases with LeaseRefreshFailed.
+	Lease LeaseRefresher
 }
 
 // BundleResolver is the consumer-side view of the digest-pinned OCI puller.
@@ -61,6 +65,7 @@ type BundleResolver interface {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=create;update;patch
 // +kubebuilder:rbac:groups=api.kagent.dev,resources=agents;agenttemplates;modelconfigs;remotemcpservers;harnesses;egresspolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch;update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch;update
@@ -169,6 +174,15 @@ func (r *AgentReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	reconcilekit.SortChildren(objs)
+	if msg, bad := renderedChildViolation(objs); bad {
+		return r.syncFailed(ctx, key, release, reconcilekit.ReasonRuntimeMaintainedSecret, msg,
+			reconcilekit.EventRuntimeMaintainedSecret, nil)
+	}
+	lease, leaseErr := r.refreshReleaseLease(ctx, release, usesGatewayProvider(in))
+	if leaseErr != nil {
+		return r.syncFailed(ctx, key, release, reconcilekit.ReasonSSAConflict, leaseErr.Error(),
+			reconcilekit.EventRenderFailed, leaseErr)
+	}
 	for _, obj := range objs {
 		if err := reconcilekit.Apply(ctx, r.Client, r.Scheme, release, obj); err != nil {
 			return r.syncFailed(ctx, key, release, reconcilekit.ReasonSSAConflict, err.Error(),
@@ -197,14 +211,20 @@ func (r *AgentReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			reconcilekit.EventChildrenUnhealthy, oerr)
 	}
 
-	if err := r.updateReleaseStatus(ctx, key, release, ad, refs, obs, staleBundle); err != nil {
+	if err := r.updateReleaseStatus(ctx, key, release, ad, refs, obs, staleBundle, lease); err != nil {
 		return ctrl.Result{}, err
+	}
+	if lease.err != nil {
+		r.Recorder.Event(release, "Warning", reconcilekit.EventLeaseRefreshFailed, lease.err.Error())
 	}
 	if err := r.setDigestSetAnnotation(ctx, key, set); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.Recorder.Eventf(release, "Normal", reconcilekit.EventReconciled,
 		"rendered %d children via %s (digest-set %s)", len(objs), ad.Name(), shortDigest(set))
+	if lease.gateway && r.Lease != nil {
+		return ctrl.Result{RequeueAfter: gatewayLeaseRefreshInterval}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -355,7 +375,7 @@ func (r *AgentReleaseReconciler) warnOversizedDecisionID(release *agentsv1alpha1
 // Operator owns Ready/Placed/SyncFailed and never touches Verified/PolicyCompliant.
 // A stale-bundle render (outage fallback) is still a successful sync —
 // SyncFailed stays False but carries BundleStale so degradation is visible.
-func (r *AgentReleaseReconciler) updateReleaseStatus(ctx context.Context, key types.NamespacedName, release *agentsv1alpha1.AgentRelease, ad adapter.RuntimeAdapter, refs []agentsv1alpha1.ChildRef, obs adapter.Observation, staleBundle bool) error {
+func (r *AgentReleaseReconciler) updateReleaseStatus(ctx context.Context, key types.NamespacedName, release *agentsv1alpha1.AgentRelease, ad adapter.RuntimeAdapter, refs []agentsv1alpha1.ChildRef, obs adapter.Observation, staleBundle bool, lease leaseOutcome) error {
 	decisionSkipped := false
 	err := reconcilekit.UpdateStatus(ctx, r.Client, key, &agentsv1alpha1.AgentRelease{}, func(rel *agentsv1alpha1.AgentRelease) {
 		decisionSkipped = mirrorDecisionID(rel)
@@ -388,6 +408,17 @@ func (r *AgentReleaseReconciler) updateReleaseStatus(ctx context.Context, key ty
 		}
 		reconcilekit.SetCondition(&rel.Status.StatusCommon.Conditions, rel.Generation,
 			agentsv1alpha1.ConditionSyncFailed, syncReason, metav1.ConditionFalse, syncMsg)
+		if lease.gateway {
+			if lease.err != nil {
+				reconcilekit.SetCondition(&rel.Status.StatusCommon.Conditions, rel.Generation,
+					agentsv1alpha1.ConditionLeaseRefreshFailed, reconcilekit.ReasonLeaseRefreshFailed, metav1.ConditionTrue, lease.err.Error())
+			} else {
+				reconcilekit.SetCondition(&rel.Status.StatusCommon.Conditions, rel.Generation,
+					agentsv1alpha1.ConditionLeaseRefreshFailed, reconcilekit.ReasonLeaseRefreshed, metav1.ConditionFalse, "gateway lease refreshed")
+			}
+		} else {
+			apimeta.RemoveStatusCondition(&rel.Status.StatusCommon.Conditions, agentsv1alpha1.ConditionLeaseRefreshFailed)
+		}
 	})
 	if err != nil {
 		return err

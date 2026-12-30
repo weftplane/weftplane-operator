@@ -743,8 +743,9 @@ func customStartManager() (client.Client, error) {
 		return nil, fmt.Errorf("manager: %w", err)
 	}
 	ca, err := customagent.New(customagent.Options{
-		PullerImage:  "ghcr.io/weftplane/puller@" + pinDigest,
-		RuntimeImage: "ghcr.io/weftplane/runtime@" + pinDigest,
+		PullerImage:     "ghcr.io/weftplane/puller@" + pinDigest,
+		RuntimeImage:    "ghcr.io/weftplane/runtime@" + pinDigest,
+		GatewayEndpoint: "http://gateway.weftplane-system.svc:8080/v1",
 	})
 	if err != nil {
 		return nil, fmt.Errorf("custom-agent adapter: %w", err)

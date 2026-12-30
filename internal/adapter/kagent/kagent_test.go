@@ -37,9 +37,14 @@ func testAdapter(t *testing.T) *Adapter {
 }
 
 // expectedMCName pins the §4.10 content-addressing: first 8 lowercase hex
-// chars of sha256 over provider, model, and the release artifact digest.
-func expectedMCName(provider, model, artifactDigest string) string {
-	sum := sha256.Sum256([]byte(provider + "\n" + model + "\n" + artifactDigest))
+// chars of sha256 over provider, model, and the release artifact digest; a
+// Gateway profile adds the release name because its lease Secret is per-release.
+func expectedMCName(provider, model, artifactDigest string, releaseName ...string) string {
+	input := provider + "\n" + model + "\n" + artifactDigest
+	if provider == "Gateway" && len(releaseName) > 0 {
+		input += "\n" + releaseName[0]
+	}
+	sum := sha256.Sum256([]byte(input))
 	return "wp-mc-" + hex.EncodeToString(sum[:4])
 }
 
@@ -470,7 +475,7 @@ func modelConfigForProfile(t *testing.T, a *Adapter, p agentsv1alpha1.ModelProfi
 	if err != nil {
 		t.Fatalf("provider %s: %v", p.Provider, err)
 	}
-	mc, ok := childByName(kids, expectedMCName(p.Provider, p.Model, digestC)).(*unstructured.Unstructured)
+	mc, ok := childByName(kids, expectedMCName(p.Provider, p.Model, digestC, in.Release.Name)).(*unstructured.Unstructured)
 	if !ok {
 		t.Fatalf("provider %s: ModelConfig not rendered", p.Provider)
 	}
@@ -614,12 +619,18 @@ func TestGatewayProviderRendersOpenAI(t *testing.T) {
 	if err != nil || !found || got != gw {
 		t.Errorf("spec.openAI.baseUrl = %q (found=%v, err=%v), want %q", got, found, err, gw)
 	}
-	if _, found, _ := unstructured.NestedString(mc.Object, "spec", "apiKeySecret"); found {
-		t.Error("Gateway profile must not render apiKeySecret (D10: the Gateway holds provider keys)")
+	got, found, err = unstructured.NestedString(mc.Object, "spec", "apiKeySecret")
+	if err != nil || !found || got != "wp-gw-lease-r1" {
+		t.Errorf("spec.apiKeySecret = %q (found=%v, err=%v), want wp-gw-lease-r1", got, found, err)
+	}
+	got, found, err = unstructured.NestedString(mc.Object, "spec", "apiKeySecretKey")
+	if err != nil || !found || got != "token" {
+		t.Errorf("spec.apiKeySecretKey = %q (found=%v, err=%v), want token", got, found, err)
 	}
 
-	// The name hash covers the DECLARED provider: a Gateway profile and a
-	// direct-OpenAI profile of the same model are distinct children.
+	// The name hash covers the DECLARED provider and release name: a Gateway
+	// profile and a direct-OpenAI profile of the same model are distinct
+	// children, and Gateway profiles of different releases do not share a lease.
 	in := fixture()
 	in.Definition.Spec.ModelProfile = p
 	in.SubDefinitions["research"].Spec.ModelProfile = agentsv1alpha1.ModelProfile{Provider: "OpenAI", Model: p.Model}
@@ -627,11 +638,25 @@ func TestGatewayProviderRendersOpenAI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if childByName(kids, expectedMCName("Gateway", p.Model, digestC)) == nil {
+	if childByName(kids, expectedMCName("Gateway", p.Model, digestC, "r1")) == nil {
 		t.Error("Gateway profile did not render its own ModelConfig")
 	}
 	if childByName(kids, expectedMCName("OpenAI", p.Model, digestC)) == nil {
 		t.Error("direct-OpenAI profile did not render its own ModelConfig")
+	}
+	other := fixture()
+	other.Release.Name = "r2"
+	other.Definition.Spec.ModelProfile = p
+	other.SubDefinitions["research"].Spec.ModelProfile = p
+	otherKids, err := a.Define(context.Background(), other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childByName(otherKids, expectedMCName("Gateway", p.Model, digestC, "r2")) == nil {
+		t.Error("Gateway ModelConfig name is not release-scoped")
+	}
+	if childByName(otherKids, expectedMCName("Gateway", p.Model, digestC, "r1")) != nil {
+		t.Error("release r2 reused release r1's Gateway ModelConfig name")
 	}
 }
 

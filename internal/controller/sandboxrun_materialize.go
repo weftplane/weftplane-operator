@@ -120,9 +120,10 @@ func sandboxQuantities(res agentsv1alpha1.SandboxResource) (cpu, mem resource.Qu
 
 // sandboxNetworkPolicy renders the §5.7 egress-allowlist VERBATIM: egress to
 // the Gateway namespace always, to the lens-ingest namespace only when
-// telemetry.ingest; ingress only from the studio namespace. No IP blocks, no
-// DNS wildcards — the sanctioned destinations are platform services with
-// their own authn.
+// telemetry.ingest; ingress only on the A2A serving port from Studio-labeled
+// pods in any namespace (empty namespaceSelector + podSelector, since Studio
+// labels its pods). No IP blocks, no DNS wildcards — the sanctioned
+// destinations are platform services with their own authn.
 func sandboxNetworkPolicy(runID string, telemetryIngest bool) *networkingv1.NetworkPolicy {
 	egress := []networkingv1.NetworkPolicyEgressRule{
 		{To: []networkingv1.NetworkPolicyPeer{{
@@ -140,6 +141,8 @@ func sandboxNetworkPolicy(runID string, telemetryIngest bool) *networkingv1.Netw
 			}},
 		})
 	}
+	ingressPort := intstr.FromInt32(sandboxContainerPort)
+	ingressProtocol := corev1.ProtocolTCP
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -152,11 +155,18 @@ func sandboxNetworkPolicy(runID string, telemetryIngest bool) *networkingv1.Netw
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress, networkingv1.PolicyTypeIngress},
 			Egress:      egress,
 			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				{From: []networkingv1.NetworkPolicyPeer{{
-					NamespaceSelector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"weftplane.io/studio": "true"},
-					},
-				}}},
+				{
+					From: []networkingv1.NetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{},
+						PodSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"weftplane.io/studio": "true"},
+						},
+					}},
+					Ports: []networkingv1.NetworkPolicyPort{{
+						Protocol: &ingressProtocol,
+						Port:     &ingressPort,
+					}},
+				},
 			},
 		},
 	}
@@ -299,13 +309,27 @@ func sandboxConfigMap(runID string, cfg agentcfg.Config) (*corev1.ConfigMap, err
 // sandboxDeployment renders the custom-adapter-shaped agent Deployment:
 // hardened podSpec, automountServiceAccountToken false (§5.3 — no K8s API,
 // no identity), the lease mounted read-only at the §7.5 path, explicit
-// requests/limits within the namespace quota.
-func sandboxDeployment(runID, runtimeImage, leaseSecretName string, res agentsv1alpha1.SandboxResource, cfg agentcfg.Config) (*appsv1.Deployment, error) {
+// requests/limits within the namespace quota. An optional validated release
+// digest rides WP_RELEASE_DIGEST and the pod-template annotation (§4.12 C9).
+func sandboxDeployment(runID, runtimeImage, leaseSecretName string, res agentsv1alpha1.SandboxResource, cfg agentcfg.Config, releaseDigest string) (*appsv1.Deployment, error) {
 	cpu, mem, err := sandboxQuantities(res)
 	if err != nil {
 		return nil, err
 	}
 	replicas := int32(1)
+	env := []corev1.EnvVar{
+		{Name: sandboxLeaseEnv, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: leaseSecretName},
+			Key:                  SandboxLeaseTokenKey,
+		}}},
+		{Name: SandboxLeaseFileEnv, Value: SandboxLeaseMountPath + "/token"},
+		{Name: SandboxRunIDEnv, Value: runID},
+	}
+	var podAnnotations map[string]string
+	if releaseDigest != "" {
+		env = append(env, corev1.EnvVar{Name: SandboxReleaseDigestEnv, Value: releaseDigest})
+		podAnnotations = map[string]string{agentsv1alpha1.AnnReleaseDigest: releaseDigest}
+	}
 	return &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{Name: sandboxUnitName(runID), Namespace: sandboxNamespaceName(runID), Labels: sandboxChildLabels()},
@@ -313,7 +337,7 @@ func sandboxDeployment(runID, runtimeImage, leaseSecretName string, res agentsv1
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{MatchLabels: sandboxChildLabels()},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: sandboxChildLabels()},
+				ObjectMeta: metav1.ObjectMeta{Labels: sandboxChildLabels(), Annotations: podAnnotations},
 				Spec: corev1.PodSpec{
 					AutomountServiceAccountToken: boolPtr(false),
 					SecurityContext: &corev1.PodSecurityContext{
@@ -337,14 +361,7 @@ func sandboxDeployment(runID, runtimeImage, leaseSecretName string, res agentsv1
 						Name:  "agent",
 						Image: runtimeImage,
 						Args:  []string{"--config", "/cfg/config.json"},
-						Env: []corev1.EnvVar{
-							{Name: sandboxLeaseEnv, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-								LocalObjectReference: corev1.LocalObjectReference{Name: leaseSecretName},
-								Key:                  SandboxLeaseTokenKey,
-							}}},
-							{Name: SandboxLeaseFileEnv, Value: SandboxLeaseMountPath + "/token"},
-							{Name: SandboxRunIDEnv, Value: runID},
-						},
+						Env:   env,
 						Ports: []corev1.ContainerPort{{
 							Name:          "a2a",
 							ContainerPort: sandboxContainerPort,

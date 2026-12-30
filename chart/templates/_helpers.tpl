@@ -41,7 +41,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{/* Per-namespace rule set — §7.1 rows 1-5, all namespaced
 (the kagent row renders only when the adapter is enabled). Consumed by
 rbac-namespaced.yaml; the release namespace additionally gets lease verbs
-there. No secrets rule by design (§7.1: the Operator never reads Secrets). */}}
+there. The only secrets rule is the write-only §7.5 gateway lease grant
+(create/update/patch, never get/list/watch) when gatewayLease.enabled. */}}
 {{- define "weftplane-operator.namespacedRules" -}}
 - apiGroups: ["agents.weftplane.io"]
   resources: ["agentreleases", "mcpartifacts"]
@@ -73,6 +74,11 @@ there. No secrets rule by design (§7.1: the Operator never reads Secrets). */}}
 - apiGroups: [""]
   resources: ["serviceaccounts"]
   verbs: ["get"]
+{{- if .Values.gatewayLease.enabled }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "update", "patch"]
+{{- end }}
 {{- if .Values.adapters.kagent.enabled }}
 - apiGroups: ["api.kagent.dev"]
   resources: ["agents", "agenttemplates", "modelconfigs", "remotemcpservers", "harnesses", "egresspolicies"]
