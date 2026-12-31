@@ -2,6 +2,31 @@
 
 Kubernetes operator: 9-kind CRD set, kagent adapter, admission webhook.
 
+## v1.0.6 (2026-12-31)
+
+Release train: removed no-op pass-through validators for AgentPolicy and AgentFleet (ValidatingWebhookConfiguration serves six kinds — AgentRelease, AgentDefinition, AgentSkill, AgentPrompt, MCPArtifact, AgentWorkflow — 6 webhooks/12 rules including /status UPDATE; agentpolicies, agentfleets, sandboxruns unserved), fail-closed NetworkPolicy defaults and strict CIDR validation (allowEgressCIDRs/apiserverIngressCIDRs lists, allowAnyEgress/allowAnyApiserverIngress opt-ins, apiserverPodPorts default []), optional digest fields (image.digest, adapters.customAgent.pullerImageDigest/runtimeImageDigest, adapters.kagent.workerPool.workerImageDigest), docs updates, and migration to the shared component-release.yml workflow.
+
+### Changed
+
+- **Removed no-op pass-through validators for `AgentPolicy` and `AgentFleet`.** The operator webhook registered validating handlers for both kinds that validated nothing (Gate's VWC covers only `agentreleases`/`agentdefinitions`/`mcpartifacts`); the handlers are gone. The chart's ValidatingWebhookConfiguration now serves the 6 validated kinds (`AgentRelease`, `AgentDefinition`, `AgentSkill`, `AgentPrompt`, `MCPArtifact`, `AgentWorkflow` — 6 webhooks / 12 rules including `/status` UPDATE) and classifies `agentpolicies`, `agentfleets`, and `sandboxruns` as unserved, preserving the CRD accounting guards. `AgentPolicy` and `AgentFleet` CRDs still ship and remain schema-only in the operator; Gate/Fleet own their semantics. Design §3.4 updated.
+- **Fail-closed operator NetworkPolicy defaults and strict validation (chart).** Removed the `0.0.0.0/0` defaults. `networkPolicy.allowEgressCIDR` → `networkPolicy.allowEgressCIDRs` (list, default `[]`), `networkPolicy.apiserverIngressCIDR` → `networkPolicy.apiserverIngressCIDRs` (list, default `[]`), added explicit opt-ins `networkPolicy.allowAnyEgress` and `networkPolicy.allowAnyApiserverIngress` (booleans, default `false`), and `networkPolicy.apiserverPodPorts` now defaults to `[]`. Empty/false renders no rule for that peer (fail-closed for egress and webhook ingress): by default only cluster DNS egress and a metrics/health-port ingress rule render. That metrics/health ingress rule has no `from` selector and is intentionally open to any source so kubelet probes (from node IPs) and Prometheus scrapes work (the chart has no metrics-ingress CIDR knob; restrict externally at cluster level if needed) — docs now state this instead of claiming all ingress is fail-closed. CIDR entries are strictly validated: `<ip>/<prefix>`, IPv4 four decimal octets 0–255 with prefix 0–32; IPv6 1–4-hex-digit groups, at most one `::`, exactly 8 groups without `::` and fewer than 8 with `::`, prefix 0–128; no whitespace or zone. Malformed entries fail the render; duplicates collapse. Catch-all entries (prefix `/0` of either family — any `<addr>/0`, not only `0.0.0.0/0`/`::/0`) are rejected unless the matching `allowAny*` opt-in is `true` (the error names the flag); `allowAny*` renders `0.0.0.0/0` (development only) and accepts catch-all entries. `allowAnyEgress`, `allowAnyApiserverIngress`, and `webhook.enabled` are type-checked as booleans (string `"true"` fails the render). Apiserver pod-port rules render only when ports AND at least one egress destination (`allowEgressCIDRs` non-empty or `allowAnyEgress=true`) are present. Webhook ingress renders only when `webhook.enabled` and `apiserverIngressCIDRs`/`allowAnyApiserverIngress` are set.
+- **Optional chart image digest fields.** `image.digest`, `adapters.customAgent.pullerImageDigest`, `adapters.customAgent.runtimeImageDigest`, and `adapters.kagent.workerPool.workerImageDigest` accept `sha256:<64 hex>`. When set, the chart renders `repository@digest` (tag stripped/ignored; the operator image digest applies to both the Deployment and the crddiff hook; the runtime digest is shared with the default Harness `workload.image`; the worker digest applies to the WorkerPool `workerImage`). A malformed digest fails the render. When empty, existing behavior is unchanged: operator image renders `repository:tag` (tag defaults to `v<appVersion>`), and adapter images keep the inline digest-pinned `name@sha256:<64 hex>` requirement.
+- **Release workflow:** `.github/workflows/release.yml` is now a thin caller of
+  the shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+  (pinned to `release-actions-v1`). Each release first waits for a successful
+  `ci.yml` push run on `main` for the tagged commit, then guards the tag
+  against the chart version and keyless cosign-sign the `weftplane-operator`,
+  `agent-runtime`, and `bundle-puller` images with SPDX JSON SBOM and
+  SLSA-lite provenance attestations (verified in-workflow), keyless cosign-sign
+  the OCI chart, and create a GitHub release with the chart package attached.
+  The previous workflow comment claimed cosign/SBOM without implementing them; design-operator §7.8
+  now matches the workflow. Previously published artifacts are not retroactively
+  signed.
+
+### Documentation
+
+- Updated `README.md`, `chart/README.md`, `chart/values.yaml`, and `docs/design-operator.md` (§3.4 six served webhook rules, §4.6/§4.7 policy/fleet not webhook-validated by the operator, §7.5 NetworkPolicy defaults/strict CIDR validation/catch-all opt-in/bool checks and truthful metrics-ingress posture, §9.1 chart values) to match the changes above.
+
 ## v1.0.5 (2026-12-30)
 
 ### Added

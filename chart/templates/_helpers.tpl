@@ -86,6 +86,140 @@ there. The only secrets rule is the write-only §7.5 gateway lease grant
 {{- end }}
 {{- end -}}
 
+{{/* Renders one container image reference. Input dict: repository (string),
+tag (string; used when digest is empty), digest (optional string),
+requiresDigest (bool: when digest is empty, repository must already be an
+inline digest-pinned name@sha256:<64 hex> ref), allowEmpty (bool: empty
+repository + empty digest renders ""), field (name for error messages).
+A non-empty digest must be sha256:<64 hex> (fail otherwise); it wins over tag
+and renders repository@digest with any tag/@digest on repository stripped. */}}
+{{- define "weftplane-operator.imageRef" -}}
+{{- $field := toString .field -}}
+{{- $repo := trim (default "" (toString .repository)) -}}
+{{- $tag := trim (default "" (toString .tag)) -}}
+{{- $digest := trim (default "" (toString .digest)) -}}
+{{- if ne $digest "" -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}
+{{- fail (printf "%s digest must be sha256:<64 hex>, got %q" $field $digest) -}}
+{{- end -}}
+{{- if eq $repo "" -}}
+{{- fail (printf "%s: image repository must be non-empty when the digest is set" $field) -}}
+{{- end -}}
+{{- $repo = regexReplaceAll "@sha256:[a-fA-F0-9]+$" $repo "" -}}
+{{- $repo = regexReplaceAll ":[^/]*$" $repo "" -}}
+{{- printf "%s@%s" $repo $digest -}}
+{{- else if .requiresDigest -}}
+{{- if not (regexMatch "^\\S+@sha256:[a-f0-9]{64}$" $repo) -}}
+{{- fail (printf "%s must be digest-pinned name@sha256:<64 hex> (or set its digest value)" $field) -}}
+{{- end -}}
+{{- $repo -}}
+{{- else if eq $repo "" -}}
+{{- if not (default false .allowEmpty) -}}
+{{- fail (printf "%s: image repository must be non-empty" $field) -}}
+{{- end -}}
+{{- else if eq $tag "" -}}
+{{- $repo -}}
+{{- else -}}
+{{- printf "%s:%s" $repo $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Validated, deduplicated CIDR list as a comma-separated string. Input
+dict: field (name for errors), value (list, empty map/string, or
+bracket/brace/CSV string), optional allowCatchAll (bool, default false) and
+allowAnyFlag (flag name named in the catch-all error). Rejects non-empty maps,
+non-string scalars, malformed CIDRs (strict IPv4/IPv6, prefix lengths, no
+whitespace/zone), and prefix-0 catch-all entries unless allowCatchAll. */}}
+{{- define "weftplane-operator.cidrList" -}}
+{{- $field := toString .field -}}
+{{- $raw := .value -}}
+{{- $allowCatchAll := default false .allowCatchAll -}}
+{{- $allowAnyFlag := toString (default "the allowAny flag" .allowAnyFlag) -}}
+{{- $items := list -}}
+{{- if eq (kindOf $raw) "invalid" -}}
+{{- else if kindIs "slice" $raw -}}
+{{- $items = $raw -}}
+{{- else if kindIs "map" $raw -}}
+{{- if gt (len $raw) 0 -}}
+{{- fail (printf "%s: map must be empty, got %d entries" $field (len $raw)) -}}
+{{- end -}}
+{{- else if kindIs "string" $raw -}}
+{{- $s := trim $raw -}}
+{{- if or (eq $s "") (eq $s "[]") (eq $s "{}") -}}
+{{- else if and (hasPrefix "[" $s) (hasSuffix "]" $s) -}}
+{{- $inner := trim (trimSuffix "]" (trimPrefix "[" $s)) -}}
+{{- if ne $inner "" -}}{{- $items = splitList "," $inner -}}{{- end -}}
+{{- else if and (hasPrefix "{" $s) (hasSuffix "}" $s) -}}
+{{- $inner := trim (trimSuffix "}" (trimPrefix "{" $s)) -}}
+{{- if ne $inner "" -}}{{- $items = splitList "," $inner -}}{{- end -}}
+{{- else -}}
+{{- $items = splitList "," $s -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "%s: unsupported value type %s" $field (kindOf $raw)) -}}
+{{- end -}}
+{{- $out := list -}}
+{{- range $item := $items -}}
+{{- $c := trim (toString $item) -}}
+{{- if ne $c "" -}}
+{{- $parts := splitList "/" $c -}}
+{{- if ne (len $parts) 2 -}}
+{{- fail (printf "%s: %q is not a CIDR (expected <ip>/<prefix>)" $field $c) -}}
+{{- end -}}
+{{- $addr := index $parts 0 -}}
+{{- $pfx := index $parts 1 -}}
+{{- $v4 := false -}}
+{{- $v6 := false -}}
+{{- $prefixOK := false -}}
+{{- if regexMatch "^[0-9.]+$" $addr -}}
+{{- $v4 = regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$" $addr -}}
+{{- $prefixOK = regexMatch "^(0|[1-9]|[12][0-9]|3[0-2])$" $pfx -}}
+{{- else if regexMatch "^[0-9a-fA-F:]+$" $addr -}}
+{{- $segs := splitList "::" $addr -}}
+{{- if and (not (contains ":::" $addr)) (eq (len $segs) 2) -}}
+{{- $left := index $segs 0 -}}
+{{- $right := index $segs 1 -}}
+{{- $count := 0 -}}
+{{- $ok := true -}}
+{{- if ne $left "" -}}
+{{- range $g := splitList ":" $left -}}
+{{- if not (regexMatch "^[0-9a-fA-F]{1,4}$" $g) -}}{{- $ok = false -}}{{- end -}}
+{{- $count = add $count 1 -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $right "" -}}
+{{- range $g := splitList ":" $right -}}
+{{- if not (regexMatch "^[0-9a-fA-F]{1,4}$" $g) -}}{{- $ok = false -}}{{- end -}}
+{{- $count = add $count 1 -}}
+{{- end -}}
+{{- end -}}
+{{- $v6 = and $ok (lt $count 8) -}}
+{{- else if and (not (contains ":::" $addr)) (eq (len $segs) 1) -}}
+{{- $groups := splitList ":" $addr -}}
+{{- $ok := eq (len $groups) 8 -}}
+{{- range $g := $groups -}}
+{{- if not (regexMatch "^[0-9a-fA-F]{1,4}$" $g) -}}{{- $ok = false -}}{{- end -}}
+{{- end -}}
+{{- $v6 = $ok -}}
+{{- end -}}
+{{- if $v6 -}}
+{{- $prefixOK = regexMatch "^(0|[1-9][0-9]?|1[01][0-9]|12[0-8])$" $pfx -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and (or $v4 $v6) $prefixOK) -}}
+{{- fail (printf "%s: %q is not a CIDR (expected <ip>/<prefix>)" $field $c) -}}
+{{- end -}}
+{{- if and (eq (int $pfx) 0) (not $allowCatchAll) -}}
+{{- fail (printf "%s: catch-all CIDR %q requires %s=true" $field $c $allowAnyFlag) -}}
+{{- end -}}
+{{- if not (has $c $out) -}}
+{{- $out = append $out $c -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $out -}}
+{{- end -}}
+
 {{/* Validated networkPolicy.apiserverPodPorts as a comma-separated list of
 integer ports in 1..65535. Accepts a YAML/JSON list, empty []/{}, bracket JSON
 strings, brace/CSV strings, and a scalar int/string as one port; rejects null,

@@ -109,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: crddiff
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: "{{ include "weftplane-operator.imageRef" (dict "repository" .Values.image.repository "tag" (.Values.image.tag | default (printf "v%s" .Chart.AppVersion)) "digest" .Values.image.digest "field" "image") }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/crddiff"]
           args: ["--crds-dir", "/crds"]

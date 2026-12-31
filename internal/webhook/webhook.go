@@ -2,7 +2,8 @@
 // Fail at the chart level): every check the frozen schema could not express in
 // CEL — digest-annotation pinning (C2a for inline/remote shapes), cross-resource
 // referential checks, allowlist subset, DAG ordering, and cycle detection.
-// Policy/Fleet CRs are Gate's to validate; they pass through untouched.
+// Policy/Fleet CRs are schema-only here; Gate and Fleet own their semantics
+// and the operator registers no validator for them.
 package webhook
 
 import (
@@ -15,7 +16,6 @@ import (
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -31,10 +31,10 @@ var digestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 // placeholders (§4.5); segment membership in spec.variables is the C2 check.
 var placeholderRE = regexp.MustCompile(`\{\{\s*\.([A-Za-z0-9_]+)`)
 
-// Validators is one CustomValidator per validated kind. AgentPolicy and
-// AgentFleet pass through untouched (Gate's contract, C5/C7) — they still
-// register handlers because the §3.4 VWC lists all 8 kinds and an unhandled
-// path would deny under failurePolicy=Fail.
+// Validators is one CustomValidator per validated kind: AgentRelease,
+// AgentDefinition, AgentSkill, AgentPrompt, MCPArtifact, and AgentWorkflow.
+// AgentPolicy and AgentFleet are not webhook-validated by the operator (Gate/
+// Fleet own them) and register no handler; SandboxRun has none either.
 type Validators struct {
 	Reader client.Reader // APIReader — admission must not read a lagging cache
 }
@@ -403,32 +403,7 @@ func Register(mgr manager.Manager, reader client.Reader) error {
 		WithValidator(&workflowValidator{}).Complete(); err != nil {
 		return fmt.Errorf("register webhook for AgentWorkflow: %w", err)
 	}
-	// Pass-through: Gate validates these (C5/C7); the operator webhook only
-	// keeps the §3.4 eight-rule surface servable.
-	if err := ctrl.NewWebhookManagedBy(mgr, &agentsv1alpha1.AgentPolicy{}).
-		WithValidator(&passThroughValidator[*agentsv1alpha1.AgentPolicy]{}).Complete(); err != nil {
-		return fmt.Errorf("register webhook for AgentPolicy: %w", err)
-	}
-	if err := ctrl.NewWebhookManagedBy(mgr, &agentsv1alpha1.AgentFleet{}).
-		WithValidator(&passThroughValidator[*agentsv1alpha1.AgentFleet]{}).Complete(); err != nil {
-		return fmt.Errorf("register webhook for AgentFleet: %w", err)
-	}
 	return nil
-}
-
-// passThroughValidator admits everything for kinds another component owns.
-type passThroughValidator[T runtime.Object] struct{}
-
-func (passThroughValidator[T]) ValidateCreate(context.Context, T) (admission.Warnings, error) {
-	return nil, nil
-}
-
-func (passThroughValidator[T]) ValidateUpdate(context.Context, T, T) (admission.Warnings, error) {
-	return nil, nil
-}
-
-func (passThroughValidator[T]) ValidateDelete(context.Context, T) (admission.Warnings, error) {
-	return nil, nil
 }
 
 type releaseValidator struct{ v *Validators }

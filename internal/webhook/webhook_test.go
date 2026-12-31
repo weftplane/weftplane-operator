@@ -443,24 +443,6 @@ func TestValidateDefinitionSandboxCarveOut(t *testing.T) {
 	}
 }
 
-func TestPassThroughValidators(t *testing.T) {
-	var p passThroughValidator[*agentsv1alpha1.AgentPolicy]
-	var f passThroughValidator[*agentsv1alpha1.AgentFleet]
-	obj := &agentsv1alpha1.AgentPolicy{}
-	if _, err := p.ValidateCreate(context.Background(), obj); err != nil {
-		t.Fatalf("policy pass-through denied: %v", err)
-	}
-	if _, err := p.ValidateUpdate(context.Background(), obj, obj); err != nil {
-		t.Fatalf("policy pass-through denied: %v", err)
-	}
-	if _, err := p.ValidateDelete(context.Background(), obj); err != nil {
-		t.Fatalf("policy pass-through denied: %v", err)
-	}
-	if _, err := f.ValidateCreate(context.Background(), &agentsv1alpha1.AgentFleet{}); err != nil {
-		t.Fatalf("fleet pass-through denied: %v", err)
-	}
-}
-
 func TestValidateWorkflow(t *testing.T) {
 	steps := func(ss ...agentsv1alpha1.WorkflowStep) *agentsv1alpha1.AgentWorkflow {
 		return &agentsv1alpha1.AgentWorkflow{

@@ -29,6 +29,9 @@ render time: every served resource must have its CRD file in chart/crds/,
 every shipped CRD must be classified (served or unserved), and each rule's
 scope is read from the CRD itself. See the guard comments for the failure
 modes. */}}
+{{- if not (kindIs "bool" .Values.webhook.enabled) }}
+{{- fail (printf "webhook.enabled must be a boolean, got %s (%v)" (kindOf .Values.webhook.enabled) .Values.webhook.enabled) }}
+{{- end }}
 {{- if .Values.webhook.enabled }}
 {{- $name := include "weftplane-operator.fullname" . }}
 {{- $svc := printf "%s-webhook.%s.svc" $name .Release.Namespace }}
@@ -78,13 +81,15 @@ data:
   ca.crt: {{ $caCrt }}
 ---
 {{- /* The 9 CRDs → served-path mapping. The operator registers a validator
-for 8 kinds (internal/webhook/webhook.go Register: release, definition,
-skill, prompt, mcpartifact, workflow, plus pass-through policy + fleet);
-controller-runtime serves each at /validate-agents-weftplane-io-v1alpha1-<singular>.
-SandboxRun has NO registered validator — a rule for it would target an
-unserved path and, with failurePolicy=Fail, reject EVERY sandboxrun write
-(the exact 1.0.1 defect class), so it is classified unserved. Adding a 10th
-CRD without extending one of these two lists fails the render.
+for 6 kinds (internal/webhook/webhook.go Register: release, definition,
+skill, prompt, mcpartifact, workflow); controller-runtime serves each at
+/validate-agents-weftplane-io-v1alpha1-<singular>. SandboxRun has NO
+registered validator; AgentPolicy and AgentFleet are schema-only in the
+operator (Gate/Fleet own their semantics) and are not webhook-validated by
+the operator. A rule for any of them would target an unserved path and, with
+failurePolicy=Fail, reject EVERY write of that kind (the exact 1.0.1 defect
+class), so all three are classified unserved. Adding a 10th CRD without
+extending one of these two lists fails the render.
 Source of truth for "served": internal/webhook/webhook.go Register(). */}}
 {{- $served := list
       (dict "plural" "agentreleases"    "singular" "agentrelease")
@@ -92,10 +97,11 @@ Source of truth for "served": internal/webhook/webhook.go Register(). */}}
       (dict "plural" "agentskills"      "singular" "agentskill")
       (dict "plural" "agentprompts"     "singular" "agentprompt")
       (dict "plural" "mcpartifacts"     "singular" "mcpartifact")
-      (dict "plural" "agentworkflows"   "singular" "agentworkflow")
-      (dict "plural" "agentpolicies"    "singular" "agentpolicy")
-      (dict "plural" "agentfleets"      "singular" "agentfleet") }}
-{{- $unserved := list (dict "plural" "sandboxruns" "singular" "sandboxrun") }}
+      (dict "plural" "agentworkflows"   "singular" "agentworkflow") }}
+{{- $unserved := list
+      (dict "plural" "sandboxruns" "singular" "sandboxrun")
+      (dict "plural" "agentpolicies" "singular" "agentpolicy")
+      (dict "plural" "agentfleets" "singular" "agentfleet") }}
 {{- /* Guard 1: every shipped CRD file must be classified above. */}}
 {{- $accounted := dict }}
 {{- range $r := concat $served $unserved }}

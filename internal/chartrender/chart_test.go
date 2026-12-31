@@ -138,10 +138,16 @@ type npEgressRule struct {
 	Ports []npPort `json:"ports"`
 }
 
+type npIngressRule struct {
+	From  []npPeer `json:"from"`
+	Ports []npPort `json:"ports"`
+}
+
 type npDoc struct {
 	Kind string `json:"kind"`
 	Spec struct {
-		Egress []npEgressRule `json:"egress"`
+		Ingress []npIngressRule `json:"ingress"`
+		Egress  []npEgressRule  `json:"egress"`
 	} `json:"spec"`
 }
 
@@ -380,11 +386,16 @@ func TestChartKagentRulesFoldIntoNamespacedRoles(t *testing.T) {
 // omitted entirely when registry.caSecret is unset.
 func TestChartRegistryEgressAndCA(t *testing.T) {
 	def := renderRaw(t)
-	if !strings.Contains(def, "port: 5000") {
-		t.Fatal("default NP must allow registry pod port 5000 (post-DNAT egress)")
-	}
 	if strings.Contains(def, "SSL_CERT_FILE") {
 		t.Fatal("default render must not set SSL_CERT_FILE")
+	}
+	// Fail-closed default: no egress ipBlock rule at all, so no registry port.
+	if strings.Contains(networkPolicyRaw(t, def), "ipBlock") {
+		t.Fatal("default NP must render no egress ipBlock rule (fail-closed)")
+	}
+	withEgress := renderRaw(t, "--set", "networkPolicy.allowEgressCIDRs={10.0.0.0/8}")
+	if !strings.Contains(networkPolicyRaw(t, withEgress), "port: 5000") {
+		t.Fatal("configured egress NP must allow registry pod port 5000 (post-DNAT egress)")
 	}
 
 	withCA := renderRaw(t,
@@ -397,8 +408,11 @@ func TestChartRegistryEgressAndCA(t *testing.T) {
 		}
 	}
 
-	noPort := renderRaw(t, "--set", "networkPolicy.registryPodPort=0")
-	if strings.Contains(noPort, "port: 5000") {
+	noPort := renderRaw(t,
+		"--set", "networkPolicy.allowEgressCIDRs={10.0.0.0/8}",
+		"--set", "networkPolicy.registryPodPort=0",
+	)
+	if strings.Contains(networkPolicyRaw(t, noPort), "port: 5000") {
 		t.Fatal("registryPodPort=0 must omit the registry pod port from the NP")
 	}
 
@@ -415,36 +429,39 @@ func TestChartRegistryEgressAndCA(t *testing.T) {
 	}
 }
 
-// TestChartApiserverPodPortsEgress pins the 1.0.4 post-DNAT apiserver fix:
-// NetworkPolicies match POST-DNAT destinations, so on CNIs that DNAT the
-// kube-apiserver Service (:443) to the pod/node port (:6443 — Calico/Canal)
-// the default NP must render one TCP rule per apiserver pod port to
-// allowEgressCIDR, in addition to the base 443/8443/9443/5000 rule. Inputs
-// are normalized and validated (scalars, lists, bracket/brace/CSV strings),
-// empty lists omit the rule, and malformed/out-of-range/null values fail the
-// render.
+// TestChartApiserverPodPortsEgress pins the post-DNAT apiserver egress rules
+// and the fail-closed NetworkPolicy defaults: the default NP renders no
+// ipBlock egress rule (empty CIDR list, empty port list), apiserver pod-port
+// rules render only when ports AND an egress destination CIDR (or
+// allowAnyEgress) are configured, inputs are normalized and validated
+// (scalars, lists, bracket/brace/CSV strings), empty port lists omit the
+// rules, and malformed/out-of-range/null values fail the render.
 func TestChartApiserverPodPortsEgress(t *testing.T) {
-	const defaultCIDR = "0.0.0.0/0"
+	const testCIDR = "10.0.0.0/8"
+	withCIDR := func(args ...string) []string {
+		return append([]string{"--set", "networkPolicy.allowEgressCIDRs={" + testCIDR + "}"}, args...)
+	}
 	valid := []struct {
 		name    string
 		setArgs []string
 		want    []int
 		cidr    string
 	}{
-		{"default", nil, []int{6443}, defaultCIDR},
-		{"scalar int", []string{"--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, defaultCIDR},
-		{"bracket string", []string{"--set", "networkPolicy.apiserverPodPorts=[6443]"}, []int{6443}, defaultCIDR},
-		{"json bracket", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443]"}, []int{6443}, defaultCIDR},
-		{"json bracket with spaces", []string{"--set-json", `networkPolicy.apiserverPodPorts="[6443, 7443]"`}, []int{6443, 7443}, defaultCIDR},
-		{"brace list", []string{"--set", "networkPolicy.apiserverPodPorts={6443,7443}"}, []int{6443, 7443}, defaultCIDR},
-		{"brace string", []string{"--set-json", `networkPolicy.apiserverPodPorts="{6443,7443}"`}, []int{6443, 7443}, defaultCIDR},
-		{"csv string", []string{"--set-json", `networkPolicy.apiserverPodPorts="6443,7443"`}, []int{6443, 7443}, defaultCIDR},
-		{"multi-port json", []string{"--set-json", "networkPolicy.apiserverPodPorts=[6443,7443]"}, []int{6443, 7443}, defaultCIDR},
-		{"custom CIDR", []string{"--set", "networkPolicy.allowEgressCIDR=10.0.0.0/8", "--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, "10.0.0.0/8"},
-		{"empty bracket", []string{"--set", "networkPolicy.apiserverPodPorts=[]"}, nil, defaultCIDR},
-		{"empty brace", []string{"--set", "networkPolicy.apiserverPodPorts={}"}, nil, defaultCIDR},
-		{"empty json list", []string{"--set-json", "networkPolicy.apiserverPodPorts=[]"}, nil, defaultCIDR},
-		{"empty json map", []string{"--set-json", "networkPolicy.apiserverPodPorts={}"}, nil, defaultCIDR},
+		{"default ports (empty)", withCIDR(), nil, testCIDR},
+		{"allowAnyEgress", []string{"--set", "networkPolicy.allowAnyEgress=true", "--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, "0.0.0.0/0"},
+		{"scalar int", withCIDR("--set", "networkPolicy.apiserverPodPorts=6443"), []int{6443}, testCIDR},
+		{"bracket string", withCIDR("--set", "networkPolicy.apiserverPodPorts=[6443]"), []int{6443}, testCIDR},
+		{"json bracket", withCIDR("--set-json", "networkPolicy.apiserverPodPorts=[6443]"), []int{6443}, testCIDR},
+		{"json bracket with spaces", withCIDR("--set-json", `networkPolicy.apiserverPodPorts="[6443, 7443]"`), []int{6443, 7443}, testCIDR},
+		{"brace list", withCIDR("--set", "networkPolicy.apiserverPodPorts={6443,7443}"), []int{6443, 7443}, testCIDR},
+		{"brace string", withCIDR("--set-json", `networkPolicy.apiserverPodPorts="{6443,7443}"`), []int{6443, 7443}, testCIDR},
+		{"csv string", withCIDR("--set-json", `networkPolicy.apiserverPodPorts="6443,7443"`), []int{6443, 7443}, testCIDR},
+		{"multi-port json", withCIDR("--set-json", "networkPolicy.apiserverPodPorts=[6443,7443]"), []int{6443, 7443}, testCIDR},
+		{"custom CIDR", []string{"--set", "networkPolicy.allowEgressCIDRs={192.168.0.0/16}", "--set", "networkPolicy.apiserverPodPorts=6443"}, []int{6443}, "192.168.0.0/16"},
+		{"empty bracket", withCIDR("--set", "networkPolicy.apiserverPodPorts=[]"), nil, testCIDR},
+		{"empty brace", withCIDR("--set", "networkPolicy.apiserverPodPorts={}"), nil, testCIDR},
+		{"empty json list", withCIDR("--set-json", "networkPolicy.apiserverPodPorts=[]"), nil, testCIDR},
+		{"empty json map", withCIDR("--set-json", "networkPolicy.apiserverPodPorts={}"), nil, testCIDR},
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -455,6 +472,37 @@ func TestChartApiserverPodPortsEgress(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("fail-closed default", func(t *testing.T) {
+		np := renderNetworkPolicy(t)
+		for _, r := range np.Spec.Egress {
+			for _, p := range r.To {
+				if p.IPBlock != nil {
+					t.Fatalf("default NP must render no ipBlock egress rule, got %+v", r)
+				}
+			}
+		}
+		raw := networkPolicyRaw(t, renderRaw(t))
+		if !strings.Contains(raw, "kube-dns") {
+			t.Fatal("default NP must still allow cluster DNS egress")
+		}
+		// Metrics/health ingress has no `from` selector and is intentionally
+		// open to any source (kubelet probes + Prometheus scrapes).
+		open := false
+		for _, r := range np.Spec.Ingress {
+			if len(r.From) == 0 && len(r.Ports) == 2 && r.Ports[0].Port == 8080 && r.Ports[1].Port == 8081 {
+				open = true
+			}
+		}
+		if !open {
+			t.Fatalf("default NP must render the open metrics/health ingress rule (no from): %+v", np.Spec.Ingress)
+		}
+		// Webhook enabled with no ingress CIDRs / opt-in: no ipBlock ingress.
+		wh := networkPolicyRaw(t, renderRaw(t, "--set", "webhook.enabled=true"))
+		if strings.Contains(wh, "ipBlock") {
+			t.Fatal("webhook-enabled default NP must render no apiserver ingress ipBlock rule (fail-closed)")
+		}
+	})
 
 	invalid := []struct {
 		name    string
@@ -499,12 +547,13 @@ func TestChartApiserverPodPortsEgress(t *testing.T) {
 
 // TestChartWebhookResource pins the 1.0.2 install-hardening fix: with
 // webhook.enabled the VWC ships as a REGULAR chart resource — one webhook
-// entry per served path (8; SandboxRun registers no validator and must get
-// no rule), each carrying a same-render caBundle and the values-driven
-// failurePolicy — and NO hook machinery (the 1.0.1 post-install Job ran
-// /bin/sh on a distroless kubectl image and could never start, wedging the
-// release as `failed`; its ConfigMap VWC was pathless and 404'd every
-// admission call under failurePolicy=Fail).
+// entry per served path (6 validated kinds; SandboxRun, AgentPolicy, and
+// AgentFleet register no operator validator and must get no rule), each
+// carrying a same-render caBundle and the values-driven failurePolicy — and
+// NO hook machinery (the 1.0.1 post-install Job ran /bin/sh on a distroless
+// kubectl image and could never start, wedging the release as `failed`; its
+// ConfigMap VWC was pathless and 404'd every admission call under
+// failurePolicy=Fail).
 func TestChartWebhookResource(t *testing.T) {
 	out := renderRaw(t, "--set", "webhook.enabled=true")
 
@@ -525,12 +574,15 @@ func TestChartWebhookResource(t *testing.T) {
 		}
 	}
 	want := map[string]bool{
-		"agentdefinition": false, "agentfleet": false, "agentpolicy": false,
-		"agentprompt": false, "agentrelease": false, "agentskill": false,
-		"agentworkflow": false, "mcpartifact": false,
+		"agentdefinition": false,
+		"agentprompt":     false,
+		"agentrelease":    false,
+		"agentskill":      false,
+		"agentworkflow":   false,
+		"mcpartifact":     false,
 	}
 	if len(paths) != len(want) {
-		t.Fatalf("want exactly 8 served webhook paths, got %d: %v", len(paths), paths)
+		t.Fatalf("want exactly 6 served webhook paths, got %d: %v", len(paths), paths)
 	}
 	for _, p := range paths {
 		if _, ok := want[p]; !ok {
@@ -543,14 +595,28 @@ func TestChartWebhookResource(t *testing.T) {
 			t.Fatalf("missing served webhook path for kind %s", p)
 		}
 	}
-	if got := strings.Count(out, "failurePolicy: Fail"); got != 8 {
-		t.Fatalf("want 8 failurePolicy: Fail entries, got %d", got)
+	vwcRaw := ""
+	for _, doc := range strings.Split(out, "\n---") {
+		if strings.Contains(doc, "kind: ValidatingWebhookConfiguration") {
+			vwcRaw = doc
+		}
 	}
-	if got := strings.Count(out, "caBundle: "); got != 8 {
-		t.Fatalf("want 8 caBundle entries (one per webhook), got %d", got)
+	if vwcRaw == "" {
+		t.Fatal("could not isolate the ValidatingWebhookConfiguration document")
 	}
-	if ig := renderRaw(t, "--set", "webhook.enabled=true", "--set", "webhook.failurePolicy=Ignore"); strings.Count(ig, "failurePolicy: Ignore") != 8 {
-		t.Fatal("webhook.failurePolicy=Ignore must render 8 failurePolicy: Ignore entries")
+	for _, unserved := range []string{"agentpolicies", "agentfleets", "sandboxruns"} {
+		if strings.Contains(vwcRaw, unserved) {
+			t.Fatalf("unserved resource %q must not appear in the VWC (no operator validator; rule would 404 under failurePolicy=Fail)", unserved)
+		}
+	}
+	if got := strings.Count(out, "failurePolicy: Fail"); got != 6 {
+		t.Fatalf("want 6 failurePolicy: Fail entries, got %d", got)
+	}
+	if got := strings.Count(out, "caBundle: "); got != 6 {
+		t.Fatalf("want 6 caBundle entries (one per webhook), got %d", got)
+	}
+	if ig := renderRaw(t, "--set", "webhook.enabled=true", "--set", "webhook.failurePolicy=Ignore"); strings.Count(ig, "failurePolicy: Ignore") != 6 {
+		t.Fatal("webhook.failurePolicy=Ignore must render 6 failurePolicy: Ignore entries")
 	}
 
 	// Helm installs Secret → Service → Deployment → VWC (the VWC is an
@@ -570,12 +636,17 @@ func TestChartWebhookResource(t *testing.T) {
 
 	// Every served resource also matches its status subresource for UPDATE so
 	// status writes do not bypass the VWC.
-	if got := strings.Count(out, "operations: [\"UPDATE\"]"); got != 8 {
-		t.Fatalf("want 8 status-subresource UPDATE rules, got %d", got)
+	if got := strings.Count(out, "operations: [\"UPDATE\"]"); got != 6 {
+		t.Fatalf("want 6 status-subresource UPDATE rules, got %d", got)
 	}
-	for _, res := range []string{"agentreleases", "agentdefinitions", "agentskills", "agentprompts", "mcpartifacts", "agentworkflows", "agentpolicies", "agentfleets"} {
+	for _, res := range []string{"agentreleases", "agentdefinitions", "agentskills", "agentprompts", "mcpartifacts", "agentworkflows"} {
 		if !strings.Contains(out, "resources: [\""+res+"/status\"]") {
 			t.Errorf("VWC missing status rule for %s/status", res)
+		}
+	}
+	for _, res := range []string{"agentpolicies", "agentfleets", "sandboxruns"} {
+		if strings.Contains(vwcRaw, "resources: [\""+res+"/status\"]") {
+			t.Errorf("VWC must not carry status rule for unserved %s/status", res)
 		}
 	}
 }
@@ -629,8 +700,8 @@ func TestChartWebhookNamespaceSelector(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			set := append([]string{"--set", "webhook.enabled=true"}, tc.set...)
 			vwc := renderVWC(t, set...)
-			if len(vwc.Webhooks) != 8 {
-				t.Fatalf("want 8 webhooks, got %d", len(vwc.Webhooks))
+			if len(vwc.Webhooks) != 6 {
+				t.Fatalf("want 6 webhooks, got %d", len(vwc.Webhooks))
 			}
 			for i, wh := range vwc.Webhooks {
 				exprs := wh.NamespaceSelector.MatchExpressions
@@ -727,6 +798,340 @@ func TestChartGatewayLeaseAndCustomAgentEndpoint(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expectRenderError(t, tc.set...)
+		})
+	}
+}
+
+// TestChartNetworkPolicyCIDRListsAndIngress pins the fail-closed CIDR-list
+// convention: explicit lists render one peer/rule per CIDR, allowAny* opt-ins
+// render 0.0.0.0/0, lists dedupe, webhook ingress requires webhook.enabled
+// plus ingress CIDRs or allowAnyApiserverIngress, and malformed CIDRs fail.
+func TestChartNetworkPolicyCIDRListsAndIngress(t *testing.T) {
+	np := renderNetworkPolicy(t,
+		"--set", "networkPolicy.allowEgressCIDRs={10.0.0.0/8,192.168.0.0/16}",
+		"--set", "networkPolicy.apiserverPodPorts=6443",
+	)
+	for _, cidr := range []string{"10.0.0.0/8", "192.168.0.0/16"} {
+		assertBaseEgressRule(t, np, cidr)
+		if got := apiserverPodPorts(t, np, cidr); !slices.Equal(got, []int{6443}) {
+			t.Fatalf("pod ports for %s = %v, want [6443]", cidr, got)
+		}
+	}
+
+	anyNP := renderNetworkPolicy(t,
+		"--set", "networkPolicy.allowAnyEgress=true",
+		"--set", "networkPolicy.allowEgressCIDRs={0.0.0.0/0}",
+	)
+	if rules := ipBlockEgressRules(anyNP, "0.0.0.0/0"); len(rules) != 1 || !isBaseEgressRule(rules[0]) {
+		t.Fatalf("allowAnyEgress + 0.0.0.0/0 must render exactly one base rule, got %+v", rules)
+	}
+
+	inNP := renderNetworkPolicy(t,
+		"--set", "webhook.enabled=true",
+		"--set", "networkPolicy.apiserverIngressCIDRs={10.1.0.0/16,10.2.0.0/16}",
+	)
+	var ingressRules []npIngressRule
+	for _, r := range inNP.Spec.Ingress {
+		for _, p := range r.From {
+			if p.IPBlock != nil {
+				ingressRules = append(ingressRules, r)
+				break
+			}
+		}
+	}
+	if len(ingressRules) != 1 {
+		t.Fatalf("want one ipBlock ingress rule, got %+v", inNP.Spec.Ingress)
+	}
+	var cidrs []string
+	for _, p := range ingressRules[0].From {
+		cidrs = append(cidrs, p.IPBlock.CIDR)
+	}
+	if !slices.Equal(cidrs, []string{"10.1.0.0/16", "10.2.0.0/16"}) {
+		t.Fatalf("ingress CIDRs = %v, want [10.1.0.0/16 10.2.0.0/16]", cidrs)
+	}
+	if len(ingressRules[0].Ports) != 1 || ingressRules[0].Ports[0].Port != 9443 {
+		t.Fatalf("ingress ports = %+v, want TCP 9443", ingressRules[0].Ports)
+	}
+
+	anyIn := renderNetworkPolicy(t, "--set", "webhook.enabled=true", "--set", "networkPolicy.allowAnyApiserverIngress=true")
+	foundAny := false
+	for _, r := range anyIn.Spec.Ingress {
+		for _, p := range r.From {
+			if p.IPBlock != nil && p.IPBlock.CIDR == "0.0.0.0/0" {
+				foundAny = true
+			}
+		}
+	}
+	if !foundAny {
+		t.Fatalf("allowAnyApiserverIngress must render a 0.0.0.0/0 ingress peer: %+v", anyIn.Spec.Ingress)
+	}
+
+	off := renderNetworkPolicy(t,
+		"--set", "networkPolicy.apiserverIngressCIDRs={10.1.0.0/16}",
+		"--set", "networkPolicy.allowAnyApiserverIngress=true",
+	)
+	for _, r := range off.Spec.Ingress {
+		for _, p := range r.From {
+			if p.IPBlock != nil {
+				t.Fatalf("webhook disabled must render no ipBlock ingress: %+v", off.Spec.Ingress)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		set     []string
+		wantErr string
+	}{
+		{"malformed egress CIDR", []string{"--set", "networkPolicy.allowEgressCIDRs={10.0.0.0}"}, "not a CIDR"},
+		{"non-IP egress CIDR", []string{"--set", "networkPolicy.allowEgressCIDRs={not-a-cidr}"}, "not a CIDR"},
+		{"malformed ingress CIDR", []string{"--set", "networkPolicy.apiserverIngressCIDRs={bad/8}"}, "not a CIDR"},
+		{"non-empty map egress", []string{"--set-json", `networkPolicy.allowEgressCIDRs={"a":"10.0.0.0/8"}`}, "map must be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := expectRenderError(t, tc.set...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error missing %q:\n%s", tc.wantErr, out)
+			}
+		})
+	}
+}
+
+// TestChartNetworkPolicyCIDRValidationAndCatchAll pins strict CIDR validation
+// (IPv4 octet/prefix bounds; IPv6 hex groups, one `::`, exact group counts,
+// prefix bounds, no whitespace/zone), prefix-/0 catch-all opt-in semantics
+// (rejected unless the matching allowAny* boolean is true, error names the
+// flag; accepted and rendered when opted in), and non-bool rejection for
+// allowAnyEgress, allowAnyApiserverIngress, and webhook.enabled.
+func TestChartNetworkPolicyCIDRValidationAndCatchAll(t *testing.T) {
+	valid := []struct {
+		name    string
+		setArgs []string
+		cidr    string
+	}{
+		{"ipv4", []string{"--set", "networkPolicy.allowEgressCIDRs={10.0.0.0/8}"}, "10.0.0.0/8"},
+		{"ipv4 host prefix", []string{"--set", "networkPolicy.allowEgressCIDRs={192.168.1.7/32}"}, "192.168.1.7/32"},
+		{"ipv6 compressed", []string{"--set", "networkPolicy.allowEgressCIDRs={2001:db8::/32}"}, "2001:db8::/32"},
+		{"ipv6 loopback", []string{"--set", "networkPolicy.allowEgressCIDRs={::1/128}"}, "::1/128"},
+		{"ipv6 full groups", []string{"--set", "networkPolicy.allowEgressCIDRs={1:2:3:4:5:6:7:8/64}"}, "1:2:3:4:5:6:7:8/64"},
+		{"ipv6 trailing ::", []string{"--set", "networkPolicy.allowEgressCIDRs={fe80::/10}"}, "fe80::/10"},
+	}
+	for _, tc := range valid {
+		t.Run("valid "+tc.name, func(t *testing.T) {
+			np := renderNetworkPolicy(t, tc.setArgs...)
+			assertBaseEgressRule(t, np, tc.cidr)
+		})
+	}
+
+	inNP := renderNetworkPolicy(t,
+		"--set", "webhook.enabled=true",
+		"--set", "networkPolicy.apiserverIngressCIDRs={2001:db8::/32,10.1.0.0/16}",
+	)
+	var ingressCIDRs []string
+	for _, r := range inNP.Spec.Ingress {
+		for _, p := range r.From {
+			if p.IPBlock != nil {
+				ingressCIDRs = append(ingressCIDRs, p.IPBlock.CIDR)
+			}
+		}
+	}
+	if !slices.Equal(ingressCIDRs, []string{"2001:db8::/32", "10.1.0.0/16"}) {
+		t.Fatalf("ingress CIDRs = %v, want [2001:db8::/32 10.1.0.0/16]", ingressCIDRs)
+	}
+
+	malformed := []string{
+		"10.0.0.0", "10.0.0.0/33", "10.0.0.0/99", "10.0.0.256/24", "10.0.0.01/24",
+		"10.0.0.0/ 24", "10.0.0.0/8 192.168.0.0/16", "10.0.0.0/8/9", "/8",
+		"2001:db8:::1/32", "2001:db8::1::2/64", "1:2:3:4:5:6:7/64",
+		"1:2:3:4:5:6:7:8:9/64", "12345::/64", "fe80::1%eth0/64", ":::/64",
+		"2001:db8::/129", "1:2:3:4:5:6:7:8::/64", ":1:2:3:4:5:6:7/64",
+		"::ffff:192.0.2.1/96",
+	}
+	for _, cidr := range malformed {
+		t.Run("malformed "+cidr, func(t *testing.T) {
+			out := expectRenderError(t, "--set", "networkPolicy.allowEgressCIDRs={"+cidr+"}")
+			if !strings.Contains(out, "is not a CIDR") {
+				t.Fatalf("render error missing %q:\n%s", "is not a CIDR", out)
+			}
+		})
+	}
+
+	catchAll := []struct {
+		name    string
+		setArgs []string
+		wantErr string
+	}{
+		{"egress 0.0.0.0/0", []string{"--set", "networkPolicy.allowEgressCIDRs={0.0.0.0/0}"}, "networkPolicy.allowAnyEgress=true"},
+		{"egress non-zero addr /0", []string{"--set", "networkPolicy.allowEgressCIDRs={10.0.0.0/0}"}, "networkPolicy.allowAnyEgress=true"},
+		{"egress ipv6 /0", []string{"--set", "networkPolicy.allowEgressCIDRs={::/0}"}, "networkPolicy.allowAnyEgress=true"},
+		{"egress ipv6 non-zero addr /0", []string{"--set", "networkPolicy.allowEgressCIDRs={2001:db8::/0}"}, "networkPolicy.allowAnyEgress=true"},
+		{"ingress 0.0.0.0/0", []string{"--set", "webhook.enabled=true", "--set", "networkPolicy.apiserverIngressCIDRs={0.0.0.0/0}"}, "networkPolicy.allowAnyApiserverIngress=true"},
+		{"ingress ipv6 /0", []string{"--set", "webhook.enabled=true", "--set", "networkPolicy.apiserverIngressCIDRs={::/0}"}, "networkPolicy.allowAnyApiserverIngress=true"},
+		{"ingress catch-all with webhook disabled", []string{"--set", "networkPolicy.apiserverIngressCIDRs={::/0}"}, "networkPolicy.allowAnyApiserverIngress=true"},
+	}
+	for _, tc := range catchAll {
+		t.Run("catch-all "+tc.name, func(t *testing.T) {
+			out := expectRenderError(t, tc.setArgs...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error missing %q:\n%s", tc.wantErr, out)
+			}
+		})
+	}
+
+	t.Run("catch-all accepted with allowAnyEgress", func(t *testing.T) {
+		np := renderNetworkPolicy(t,
+			"--set", "networkPolicy.allowAnyEgress=true",
+			"--set", "networkPolicy.allowEgressCIDRs={0.0.0.0/0,10.0.0.0/0,::/0}",
+		)
+		for _, cidr := range []string{"0.0.0.0/0", "10.0.0.0/0", "::/0"} {
+			assertBaseEgressRule(t, np, cidr)
+		}
+		if rules := ipBlockEgressRules(np, "0.0.0.0/0"); len(rules) != 1 {
+			t.Fatalf("0.0.0.0/0 must render once (deduped), got %d", len(rules))
+		}
+	})
+
+	t.Run("catch-all accepted with allowAnyApiserverIngress", func(t *testing.T) {
+		np := renderNetworkPolicy(t,
+			"--set", "webhook.enabled=true",
+			"--set", "networkPolicy.allowAnyApiserverIngress=true",
+			"--set", "networkPolicy.apiserverIngressCIDRs={::/0}",
+		)
+		var cidrs []string
+		for _, r := range np.Spec.Ingress {
+			for _, p := range r.From {
+				if p.IPBlock != nil {
+					cidrs = append(cidrs, p.IPBlock.CIDR)
+				}
+			}
+		}
+		if !slices.Equal(cidrs, []string{"0.0.0.0/0", "::/0"}) {
+			t.Fatalf("ingress CIDRs = %v, want [0.0.0.0/0 ::/0]", cidrs)
+		}
+	})
+
+	nonBool := []struct {
+		name    string
+		setArgs []string
+		wantErr string
+	}{
+		{"allowAnyEgress string true", []string{"--set-string", "networkPolicy.allowAnyEgress=true"}, "networkPolicy.allowAnyEgress must be a boolean"},
+		{"allowAnyEgress string false", []string{"--set-string", "networkPolicy.allowAnyEgress=false"}, "networkPolicy.allowAnyEgress must be a boolean"},
+		{"allowAnyApiserverIngress string", []string{"--set-string", "networkPolicy.allowAnyApiserverIngress=true"}, "networkPolicy.allowAnyApiserverIngress must be a boolean"},
+		{"webhook.enabled string", []string{"--set-string", "webhook.enabled=true"}, "webhook.enabled must be a boolean"},
+	}
+	for _, tc := range nonBool {
+		t.Run("non-bool "+tc.name, func(t *testing.T) {
+			out := expectRenderError(t, tc.setArgs...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error missing %q:\n%s", tc.wantErr, out)
+			}
+		})
+	}
+}
+
+// TestChartImageDigest pins the optional digest fields for every chart image:
+// a valid sha256:<64 hex> digest renders repository@digest (tag stripped and
+// tag ignored), empty keeps the existing behavior, and malformed digests fail
+// the render.
+func TestChartImageDigest(t *testing.T) {
+	pin := "sha256:" + strings.Repeat("b", 64)
+
+	def := renderRaw(t)
+	if !strings.Contains(def, `image: "ghcr.io/weftplane/weftplane-operator:v`) {
+		t.Fatal("default render must keep the tag-based operator image")
+	}
+
+	out := renderRaw(t, "--set", "image.digest="+pin, "--set", "image.tag=v9.9.9")
+	if got := strings.Count(out, `image: "ghcr.io/weftplane/weftplane-operator@`+pin+`"`); got != 2 {
+		t.Fatalf("want operator@digest in Deployment and crddiff hook (2), got %d", got)
+	}
+	if strings.Contains(out, "weftplane-operator:v9.9.9") {
+		t.Fatal("image.digest must win over image.tag")
+	}
+
+	// Adapter images: repository (+ optional tag) + digest field compose
+	// repository@digest, stripping any tag; the inline pinned-ref behavior
+	// remains when the digest field is empty.
+	custom := renderRaw(t,
+		"--set", "adapters.customAgent.enabled=true",
+		"--set", "adapters.customAgent.pullerImage=ghcr.io/weftplane/bundle-puller",
+		"--set", "adapters.customAgent.pullerImageDigest="+pin,
+		"--set", "adapters.customAgent.runtimeImage=ghcr.io/weftplane/agent-runtime:v1.0.5",
+		"--set", "adapters.customAgent.runtimeImageDigest="+pin,
+	)
+	for _, want := range []string{
+		"--custom-agent-puller-image=ghcr.io/weftplane/bundle-puller@" + pin,
+		"--custom-agent-runtime-image=ghcr.io/weftplane/agent-runtime@" + pin,
+	} {
+		if !strings.Contains(custom, want) {
+			t.Errorf("custom-agent digest render missing %q", want)
+		}
+	}
+
+	kagent := renderRaw(t,
+		"--set", "adapters.customAgent.runtimeImage=ghcr.io/weftplane/agent-runtime",
+		"--set", "adapters.customAgent.runtimeImageDigest="+pin,
+		"--set", "adapters.kagent.enabled=true",
+		"--set-string", "adapters.kagent.harness.workloadCommand[0]=/app",
+		"--set", "adapters.kagent.workerPool.workerImage=ghcr.io/kagent-dev/substrate/ateworker-gvisor",
+		"--set", "adapters.kagent.workerPool.workerImageDigest="+pin,
+	)
+	for _, want := range []string{
+		`image: "ghcr.io/weftplane/agent-runtime@` + pin + `"`,
+		`workerImage: "ghcr.io/kagent-dev/substrate/ateworker-gvisor@` + pin + `"`,
+	} {
+		if !strings.Contains(kagent, want) {
+			t.Errorf("kagent digest render missing %q", want)
+		}
+	}
+
+	inlinePin := "ghcr.io/weftplane/agent-runtime@" + pin
+	inline := renderRaw(t,
+		"--set", "adapters.customAgent.enabled=true",
+		"--set", "adapters.customAgent.pullerImage=ghcr.io/weftplane/bundle-puller@"+pin,
+		"--set", "adapters.customAgent.runtimeImage="+inlinePin,
+	)
+	if !strings.Contains(inline, "--custom-agent-runtime-image="+inlinePin) {
+		t.Error("inline digest-pinned refs must still render unchanged when the digest fields are empty")
+	}
+
+	invalid := []struct {
+		name    string
+		set     []string
+		wantErr string
+	}{
+		{"operator digest malformed", []string{"--set", "image.digest=sha256:abc"}, "image digest must be sha256:<64 hex>"},
+		{"puller digest malformed", []string{
+			"--set", "adapters.customAgent.enabled=true",
+			"--set", "adapters.customAgent.pullerImage=ghcr.io/weftplane/bundle-puller",
+			"--set", "adapters.customAgent.pullerImageDigest=notadigest",
+		}, "adapters.customAgent.pullerImage digest must be sha256:<64 hex>"},
+		{"runtime digest malformed", []string{
+			"--set", "adapters.customAgent.enabled=true",
+			"--set", "adapters.customAgent.pullerImage=ghcr.io/weftplane/bundle-puller@" + pin,
+			"--set", "adapters.customAgent.runtimeImage=ghcr.io/weftplane/agent-runtime",
+			"--set", "adapters.customAgent.runtimeImageDigest=sha256:" + strings.Repeat("g", 64),
+		}, "adapters.customAgent.runtimeImage digest must be sha256:<64 hex>"},
+		{"worker digest malformed", []string{
+			"--set", "adapters.customAgent.runtimeImage=ghcr.io/weftplane/agent-runtime@" + pin,
+			"--set", "adapters.kagent.enabled=true",
+			"--set-string", "adapters.kagent.harness.workloadCommand[0]=/app",
+			"--set", "adapters.kagent.workerPool.workerImage=ghcr.io/kagent-dev/substrate/ateworker-gvisor",
+			"--set", "adapters.kagent.workerPool.workerImageDigest=sha256:deadbeef",
+		}, "adapters.kagent.workerPool.workerImage digest must be sha256:<64 hex>"},
+		{"digest without repository", []string{
+			"--set", "adapters.customAgent.enabled=true",
+			"--set", "adapters.customAgent.pullerImageDigest=" + pin,
+			"--set", "adapters.customAgent.runtimeImage=" + inlinePin,
+		}, "image repository must be non-empty"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			out := expectRenderError(t, tc.set...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("render error missing %q:\n%s", tc.wantErr, out)
+			}
 		})
 	}
 }

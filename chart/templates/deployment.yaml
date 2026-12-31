@@ -1,18 +1,8 @@
-{{- if .Values.adapters.customAgent.enabled }}
-{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
-{{- if not (regexMatch $pin (.Values.adapters.customAgent.pullerImage | toString)) }}
-{{- fail "adapters.customAgent.pullerImage must be digest-pinned name@sha256:<64 hex>" }}
-{{- end }}
-{{- if not (regexMatch $pin (.Values.adapters.customAgent.runtimeImage | toString)) }}
-{{- fail "adapters.customAgent.runtimeImage must be digest-pinned name@sha256:<64 hex>" }}
-{{- end }}
-{{- end }}
+{{- $pullerImage := include "weftplane-operator.imageRef" (dict "repository" .Values.adapters.customAgent.pullerImage "digest" .Values.adapters.customAgent.pullerImageDigest "requiresDigest" .Values.adapters.customAgent.enabled "allowEmpty" true "field" "adapters.customAgent.pullerImage") }}
+{{- $runtimeImage := include "weftplane-operator.imageRef" (dict "repository" .Values.adapters.customAgent.runtimeImage "digest" .Values.adapters.customAgent.runtimeImageDigest "requiresDigest" (or .Values.adapters.customAgent.enabled .Values.adapters.kagent.enabled .Values.sandbox.enabled) "allowEmpty" true "field" "adapters.customAgent.runtimeImage") }}
 {{- if .Values.sandbox.enabled }}
 {{- if .Values.watchNamespaces }}
 {{- fail "sandbox.enabled requires cluster-scoped mode (watchNamespaces must be empty): the sandbox controller creates and deletes wp-sbx-* namespaces" }}
-{{- end }}
-{{- if not (regexMatch "^\\S+@sha256:[a-f0-9]{64}$" (.Values.adapters.customAgent.runtimeImage | toString)) }}
-{{- fail "sandbox.enabled requires adapters.customAgent.runtimeImage to be a digest-pinned name@sha256:<64 hex> (the ONE shared agent runtime pin)" }}
 {{- end }}
 {{- end }}
 {{- if .Values.gatewayLease.enabled }}
@@ -64,7 +54,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: manager
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: "{{ include "weftplane-operator.imageRef" (dict "repository" .Values.image.repository "tag" (.Values.image.tag | default (printf "v%s" .Chart.AppVersion)) "digest" .Values.image.digest "field" "image") }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --leader-elect
@@ -86,8 +76,8 @@ spec:
             - --adapters={{ join "," $adapters }}
             {{- end }}
             {{- if .Values.adapters.customAgent.enabled }}
-            - --custom-agent-puller-image={{ .Values.adapters.customAgent.pullerImage }}
-            - --custom-agent-runtime-image={{ .Values.adapters.customAgent.runtimeImage }}
+            - --custom-agent-puller-image={{ $pullerImage }}
+            - --custom-agent-runtime-image={{ $runtimeImage }}
             {{- with .Values.adapters.customAgent.gatewayEndpoint }}
             - --custom-agent-gateway-endpoint={{ . }}
             {{- end }}

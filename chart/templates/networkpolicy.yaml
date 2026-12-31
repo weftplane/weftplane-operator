@@ -1,10 +1,45 @@
 {{- /* §7.5 default-deny for the operator pod with explicit allows:
-kube-apiserver/registry egress (443, plus 9443 for the Gateway lease
-contract, plus the registry POD port and apiserver POD ports for post-DNAT
-matching), cluster DNS, webhook ingress from kube-apiserver only, and
-metrics/probe ingress for the scrape and kubelet. CIDRs are values — pin
-them per cluster in production. */}}
+kube-apiserver/registry/Gateway egress (443/8443/9443, plus the registry POD
+port and apiserver POD ports for post-DNAT matching), cluster DNS, webhook
+ingress from configured source CIDRs, and metrics/health-port ingress for the
+scrape and kubelet. Egress and webhook ingress are fail-closed by default:
+CIDR lists default to [] and allowAny* opt-ins default to false, so no ipBlock
+egress or apiserver webhook ingress rule renders until CIDRs (or an allowAny
+opt-in) are configured. The metrics/health ingress rule has no `from` selector:
+it is intentionally open to any source so kubelet probes from node IPs and
+Prometheus scrapes work; restrict it externally (e.g. cluster-level policy)
+when a narrower source set is required. */}}
+{{- if not (kindIs "bool" .Values.networkPolicy.enabled) -}}
+{{- fail (printf "networkPolicy.enabled must be a boolean, got %s (%v)" (kindOf .Values.networkPolicy.enabled) .Values.networkPolicy.enabled) -}}
+{{- end -}}
 {{- if .Values.networkPolicy.enabled }}
+{{- if not (kindIs "bool" .Values.networkPolicy.allowAnyEgress) -}}
+{{- fail (printf "networkPolicy.allowAnyEgress must be a boolean, got %s (%v)" (kindOf .Values.networkPolicy.allowAnyEgress) .Values.networkPolicy.allowAnyEgress) -}}
+{{- end -}}
+{{- if not (kindIs "bool" .Values.networkPolicy.allowAnyApiserverIngress) -}}
+{{- fail (printf "networkPolicy.allowAnyApiserverIngress must be a boolean, got %s (%v)" (kindOf .Values.networkPolicy.allowAnyApiserverIngress) .Values.networkPolicy.allowAnyApiserverIngress) -}}
+{{- end -}}
+{{- $egressList := include "weftplane-operator.cidrList" (dict "field" "networkPolicy.allowEgressCIDRs" "value" .Values.networkPolicy.allowEgressCIDRs "allowCatchAll" .Values.networkPolicy.allowAnyEgress "allowAnyFlag" "networkPolicy.allowAnyEgress") }}
+{{- $egressCIDRs := list }}
+{{- if .Values.networkPolicy.allowAnyEgress }}
+{{- $egressCIDRs = append $egressCIDRs "0.0.0.0/0" }}
+{{- end }}
+{{- range $cidr := splitList "," $egressList }}
+{{- if and $cidr (not (has $cidr $egressCIDRs)) }}
+{{- $egressCIDRs = append $egressCIDRs $cidr }}
+{{- end }}
+{{- end }}
+{{- $ingressList := include "weftplane-operator.cidrList" (dict "field" "networkPolicy.apiserverIngressCIDRs" "value" .Values.networkPolicy.apiserverIngressCIDRs "allowCatchAll" .Values.networkPolicy.allowAnyApiserverIngress "allowAnyFlag" "networkPolicy.allowAnyApiserverIngress") }}
+{{- $ingressCIDRs := list }}
+{{- if .Values.networkPolicy.allowAnyApiserverIngress }}
+{{- $ingressCIDRs = append $ingressCIDRs "0.0.0.0/0" }}
+{{- end }}
+{{- range $cidr := splitList "," $ingressList }}
+{{- if and $cidr (not (has $cidr $ingressCIDRs)) }}
+{{- $ingressCIDRs = append $ingressCIDRs $cidr }}
+{{- end }}
+{{- end }}
+{{- $apiserverPodPorts := include "weftplane-operator.apiserverPodPorts" . }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -19,10 +54,12 @@ spec:
       control-plane: controller-manager
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    {{- if .Values.webhook.enabled }}
+    {{- if and .Values.webhook.enabled (gt (len $ingressCIDRs) 0) }}
     - from:
+        {{- range $cidr := $ingressCIDRs }}
         - ipBlock:
-            cidr: {{ .Values.networkPolicy.apiserverIngressCIDR }}
+            cidr: {{ $cidr | quote }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.webhook.port }}
@@ -33,9 +70,10 @@ spec:
         - protocol: TCP
           port: {{ .Values.healthProbe.bindAddress | trimPrefix ":" | int }}
   egress:
+    {{- range $cidr := $egressCIDRs }}
     - to:
         - ipBlock:
-            cidr: {{ .Values.networkPolicy.allowEgressCIDR }}
+            cidr: {{ $cidr | quote }}
       ports:
         - protocol: TCP
           port: 443
@@ -43,24 +81,23 @@ spec:
           port: 8443
         - protocol: TCP
           port: 9443
-        {{- if gt (int .Values.networkPolicy.registryPodPort) 0 }}
+        {{- if gt (int $.Values.networkPolicy.registryPodPort) 0 }}
         {{- /* Policies match POST-DNAT: a ClusterIP svc pull surfaces the
         backing pod's port, not 443 — see values.yaml registryPodPort. */}}
         - protocol: TCP
-          port: {{ .Values.networkPolicy.registryPodPort }}
+          port: {{ $.Values.networkPolicy.registryPodPort }}
         {{- end }}
-    {{- $apiserverPodPorts := include "weftplane-operator.apiserverPodPorts" . }}
+    {{- end }}
     {{- range $port := splitList "," $apiserverPodPorts }}
     {{- if ne $port "" }}
-    {{- /* Policies match POST-DNAT: an apiserver Service egress on 443
-    surfaces the apiserver pod/node port on Calico/Canal — see values.yaml
-    apiserverPodPorts. */}}
+    {{- range $cidr := $egressCIDRs }}
     - to:
         - ipBlock:
-            cidr: {{ $.Values.networkPolicy.allowEgressCIDR }}
+            cidr: {{ $cidr | quote }}
       ports:
         - protocol: TCP
           port: {{ int $port }}
+    {{- end }}
     {{- end }}
     {{- end }}
     - to:

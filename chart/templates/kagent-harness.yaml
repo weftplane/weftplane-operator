@@ -5,10 +5,7 @@ check). env[] starts empty and every name is scanned for credential shapes — a
 secret-shaped literal is a chart-render-time refusal. workload.command is
 required non-empty by the pinned CRD's CEL rules for BYO harnesses. */}}
 {{- if .Values.adapters.kagent.enabled }}
-{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
-{{- if not (regexMatch $pin (.Values.adapters.customAgent.runtimeImage | toString)) }}
-{{- fail "adapters.customAgent.runtimeImage must be digest-pinned name@sha256:<64 hex> when the kagent adapter is enabled (the default Harness workload.image shares the pin)" }}
-{{- end }}
+{{- $runtimeImage := include "weftplane-operator.imageRef" (dict "repository" .Values.adapters.customAgent.runtimeImage "digest" .Values.adapters.customAgent.runtimeImageDigest "requiresDigest" true "field" "adapters.customAgent.runtimeImage") }}
 {{- if not (gt (len .Values.adapters.kagent.harness.workloadCommand) 0) }}
 {{- fail "adapters.kagent.harness.workloadCommand must be a non-empty list (v1.0.1 Harness CEL: BYO harnesses must specify workload.command)" }}
 {{- end }}
@@ -40,7 +37,7 @@ spec:
     snapshotPolicy:
       location: {{ $loc | quote }}
   workload:
-    image: {{ .Values.adapters.customAgent.runtimeImage | quote }}
+    image: {{ $runtimeImage | quote }}
     command:
       {{- toYaml .Values.adapters.kagent.harness.workloadCommand | nindent 6 }}
     {{- with .Values.adapters.kagent.harness.workloadArgs }}

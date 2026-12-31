@@ -111,7 +111,7 @@ Every `*WebhookConfiguration` created by a full platform install, with failure p
 
 | WebhookConfiguration (generated name) | Owner | Type | Rules | failurePolicy | Side effects | Timeout |
 |---|---|---|---|---|---|---|
-| `<fullname>-validation.agents.weftplane.io` | **Operator** | Validating | 8 webhooks / 16 rules: for each of the 8 served kinds, bare-resource CREATE/UPDATE plus `/status` UPDATE (`SandboxRun` is unserved and has no rule) | **`Fail`** | None | 5 s |
+| `<fullname>-validation.agents.weftplane.io` | **Operator** | Validating | 6 webhooks / 12 rules: for each of the 6 served kinds (`AgentRelease`, `AgentDefinition`, `AgentSkill`, `AgentPrompt`, `MCPArtifact`, `AgentWorkflow`), bare-resource CREATE/UPDATE plus `/status` UPDATE. `AgentPolicy` and `AgentFleet` are schema-only in the Operator and are **not** webhook-validated by the Operator (Gate/Fleet own their semantics); `SandboxRun` has no Operator validator. All three are unserved and get no rule (a rule for an unserved path rejects every matched write under `failurePolicy: Fail`) | **`Fail`** | None | 5 s |
 | `weftplane-gate-policy.weftplane.io` | Gate | Validating | CREATE/UPDATE on `AgentRelease`, `AgentDefinition`, `MCPArtifact` | **`Fail`** — deny with problem+json naming unevaluated rules | None | 10 s |
 
 Rules that hold:
@@ -380,7 +380,7 @@ status:
 
 ### 4.6 `AgentPolicy` (plural `agentpolicies`) — schema only
 
-**Purpose:** governance constraints. **The Operator defines the schema; Gate owns semantics, evaluation, and the policy webhook** — a reader must not conclude the Operator evaluates policy. The schema below is the storage shape; the rule DSL (CEL built-ins, Rego bundles) is specified in the Gate design. Gate's controller writes status.
+**Purpose:** governance constraints. **The Operator defines the schema; Gate owns semantics, evaluation, and the policy webhook** — a reader must not conclude the Operator evaluates policy, and the Operator's validating webhook registers no handler for `AgentPolicy` (it is classified unserved in the chart VWC). The schema below is the storage shape; the rule DSL (CEL built-ins, Rego bundles) is specified in the Gate design. Gate's controller writes status.
 
 ```yaml
 apiVersion: agents.weftplane.io/v1alpha1
@@ -406,7 +406,7 @@ status:                                       # WRITTEN BY GATE, not the Operato
 
 ### 4.7 `AgentFleet` (plural `agentfleets`) — schema only
 
-**Purpose:** placement across clusters. **Schema defined here; placement logic, rollout, and status are Fleet's.** The Operator merely honors the *final* per-cluster manifests Fleet produces (§3.5); it never computes placement.
+**Purpose:** placement across clusters. **Schema defined here; placement logic, rollout, and status are Fleet's.** The Operator merely honors the *final* per-cluster manifests Fleet produces (§3.5); it never computes placement. The Operator's validating webhook registers no handler for `AgentFleet` (classified unserved in the chart VWC); Fleet validates it.
 
 ```yaml
 apiVersion: agents.weftplane.io/v1alpha1
@@ -771,7 +771,7 @@ All OCI pulls (manifest, config, bundle layers) are **by digest, never by tag** 
 
 ### 7.5 Network policy and internal transport
 
-The chart ships a **default-deny NetworkPolicy** for the operator pod with explicit allows: kube-apiserver (8443/443), cluster DNS, the OCI registry (443, plus `networkPolicy.registryPodPort`), the Gateway internal mTLS port (9443, for lease refresh), and the webhook port (9443) from `kube-apiserver` only. Because NetworkPolicies match **POST-DNAT** destinations, `networkPolicy.apiserverPodPorts` (default `[6443]`, render-time validated integers 1..65535) additionally renders TCP egress rules to `networkPolicy.allowEgressCIDR` for the kube-apiserver **pod/node** port: on CNIs that DNAT the apiserver Service (`:443`) to `nodeIP:6443` (e.g. Calico/Canal), an allow-443-only policy never matches and leader-election/watch traffic stalls. `[]`/`{}` omits those rules for CNIs that preserve destination port 443. On post-DNAT CNIs `networkPolicy.allowEgressCIDR` must cover the node/pod destination IPs, not just the Service VIP, for the 6443 rule to match. The Operator participates in internal mTLS with a per-component identity (SPIFFE-style, platform CA) whenever it calls sibling services: the kube-apiserver, the OCI registry, and — for lease refresh — the Gateway on 9443 (mTLS identity `sa/operator`). The operator pod runs with the hardened securityContext of §9.2.
+The chart ships a **default-deny NetworkPolicy** for the operator pod whose egress and webhook ingress are **fail-closed by default**: the CIDR knobs are explicit lists defaulting to `[]` (`networkPolicy.allowEgressCIDRs`, `networkPolicy.apiserverIngressCIDRs`) with explicit `allowAny` opt-in booleans defaulting to `false` (`networkPolicy.allowAnyEgress`, `networkPolicy.allowAnyApiserverIngress`), and `networkPolicy.apiserverPodPorts` defaults to `[]`. Empty/false renders no rule for that peer, leaving only cluster DNS egress (UDP/TCP 53 to `kube-dns` pods in `kube-system`) and a metrics/health-port ingress rule; that ingress rule has no `from` selector and is **intentionally open to any source** so kubelet probes (from node IPs) and Prometheus scrapes work — the chart has no metrics-ingress CIDR knob, so narrower source restriction is external cluster policy. When configured, explicit allows cover kube-apiserver (8443/443), the OCI registry (443, plus `networkPolicy.registryPodPort`, default 5000; `0` omits it), the Gateway internal mTLS port (9443, for lease refresh), and the webhook port (from the configured source CIDRs, typically `kube-apiserver`, rendered only when `webhook.enabled` and `apiserverIngressCIDRs`/`allowAnyApiserverIngress` are set). Each CIDR list entry must be a strict `<ip>/<prefix>` string: IPv4 four decimal octets 0–255 with prefix 0–32; IPv6 1–4-hex-digit groups, at most one `::`, exactly 8 groups without `::` and fewer than 8 with `::`, prefix 0–128; no whitespace or zone. Malformed entries fail the render; duplicates collapse. Catch-all entries (prefix length 0 for either family — any `<addr>/0`, not only `0.0.0.0/0`/`::/0`) are rejected unless the corresponding `allowAny*` opt-in is `true` (the error names the flag); `allowAnyEgress`/`allowAnyApiserverIngress` opt into rendering `0.0.0.0/0` (development only) and accept catch-all entries. `allowAnyEgress`, `allowAnyApiserverIngress`, and `webhook.enabled` must be booleans — a string `"true"` fails the render. Because NetworkPolicies match **POST-DNAT** destinations, `networkPolicy.apiserverPodPorts` (default `[]`, render-time validated integers 1..65535) additionally renders TCP egress rules for the kube-apiserver **pod/node** port for each egress destination CIDR, only when ports AND an egress destination (`allowEgressCIDRs` non-empty or `allowAnyEgress=true`) are present: on CNIs that DNAT the apiserver Service (`:443`) to `nodeIP:6443` (e.g. Calico/Canal), an allow-443-only policy never matches and leader-election/watch traffic stalls — configure `[6443]` there and pin `allowEgressCIDRs` to the node/pod destination IPs, not just the Service VIP; leave `[]` on CNIs that preserve destination port 443. The Operator participates in internal mTLS with a per-component identity (SPIFFE-style, platform CA) whenever it calls sibling services: the kube-apiserver, the OCI registry, and — for lease refresh — the Gateway on 9443 (mTLS identity `sa/operator`). The operator pod runs with the hardened securityContext of §9.2.
 
 **Gateway lease refresh (implemented; chart default off).** When `gatewayLease.enabled`, the chart mounts the operator SPIFFE client cert/key (`gatewayLease.clientSecret`) and Gateway internal CA (`gatewayLease.caSecret`) read-only under `/etc/wp-gateway-lease/{client,ca}` and passes `--gateway-lease-endpoint`, `--gateway-lease-cluster`, `--gateway-lease-client-cert`, `--gateway-lease-client-key`, and `--gateway-lease-ca`; the flags are all-or-none and fail-fast at startup. For each Gateway-provider release (main definition or sub-definition), `AgentReleaseReconciler` calls the Gateway internal mTLS Connect JSON surface `POST /weftplane.gateway.v1.LeaseService/Refresh` (`Connect-Protocol-Version: 1`, `Content-Type: application/json`, `Accept: application/json`) with `release_ref` `{cluster}/{namespace}/{name}`, `release_digest` (`sha256:<64 hex>`), and `audiences: []`, then SSA-applies the per-release Opaque `Secret wp-gw-lease-<release>` in the release namespace with key `token`, annotation `weftplane.io/runtime-maintained: "true"`, and a controller ownerRef to the release. The controller requeues every 10 minutes for Gateway-provider releases; the Gateway owns token validity (`expires_at` is not trusted by the operator). Tokens are never logged or returned in errors and never read back by the operator. A refresh failure (refresher unconfigured, Gateway error, or empty token) sets `AgentRelease` condition `LeaseRefreshFailed=True` (`reason=LeaseRefreshFailed`, Warning event, sanitized message) while rendered children still apply; a successful refresh sets `LeaseRefreshFailed=False` (`reason=LeaseRefreshed`) and non-Gateway releases remove the condition. Only the lease loop may write runtime-maintained Secrets: rendered children carrying `weftplane.io/runtime-maintained=true` or named `wp-gw-lease-*` fail `SyncFailed reason=RuntimeMaintainedSecret`, and the rendered-children digest-set (§5.5) excludes runtime-maintained Secrets. The chart grants write-only Secret RBAC (`create`/`update`/`patch`, never `get`/`list`/`watch`) only when enabled (§7.1). Adapters consume the Secret: custom-agent mounts it read-only at `/var/run/wfp/lease` (key `token`) and sets `WFP_GATEWAY_TOKEN_FILE=/var/run/wfp/lease/token` for every unit; kagent binds it as `ModelConfig.apiKeySecret`/`apiKeySecretKey` with `baseUrl` set to `adapters.kagent.gatewayEndpoint`. The agent-runtime's `message/send` and `eval/invoke` read the token file (`WFP_GATEWAY_TOKEN_FILE`, then `WP_LEASE_FILE`, default `/var/run/wfp/lease/token`), call Gateway `/v1/infer` with a Bearer token and the camelCase request contract (`model`, `system`, `messages`, `maxTokens`, optional `temperature`/`topP`), extract text from the common OpenAI/Anthropic/Responses response shapes, and fail closed for non-Gateway providers, missing/malformed tokens, or unsupported streaming. Platform enablement requires externally provisioned operator SPIFFE identity (`sa/operator`) and Gateway internal CA Secrets — this chart does not mint them.
 
@@ -793,7 +793,7 @@ Digest-set determinism (§5.5) + Fleet's cosign signature over rendered bundles 
 
 ### 7.8 Supply chain
 
-The Operator image (`ghcr.io/weftplane/weftplane-operator`) is multi-arch, **cosign-signed, with SPDX 2.3 SBOM attestation**; the chart records the expected digest, and the installer verifies before install. Dependencies are vendored Go modules with `govulncheck` in CI. The Operator itself pulls *its* runtime inputs only from the API server and the OCI registry — it has no other egress (§7.5).
+The Operator image (`ghcr.io/weftplane/weftplane-operator`), agent-runtime (`ghcr.io/weftplane/agent-runtime`), and bundle-puller (`ghcr.io/weftplane/bundle-puller`) images are multi-arch, **keyless cosign-signed, with SPDX JSON SBOM and SLSA-lite provenance attestations (verified in-workflow)**; the OCI chart is keyless cosign-signed and each release creates a GitHub release with the chart package attached (shared `component-release.yml` workflow in `weftplane/weftplane`, invoked by `.github/workflows/release.yml`). The chart records the expected digest, and the installer verifies before install. Dependencies are vendored Go modules with `govulncheck` in CI. The Operator itself pulls *its* runtime inputs only from the API server and the OCI registry — it has no other egress (§7.5).
 
 ## 8. Testing strategy
 
@@ -820,17 +820,19 @@ The envtest suites are guarded by the `envtest` build tag and skip unless `KUBEB
 ```yaml
 # chart values (abridged; full contract in chart/values.yaml)
 replicaCount: 1
-image: { repository: ghcr.io/weftplane/weftplane-operator, tag: "" }   # "" ⇒ chart appVersion (digest-recorded)
+image: { repository: ghcr.io/weftplane/weftplane-operator, tag: "", digest: "" }   # "" tag ⇒ chart appVersion; non-empty digest ⇒ repository@digest
 adapters:
   customAgent:
     enabled: false
-    pullerImage: ""                       # both images must be digest-pinned
+    pullerImage: ""                       # inline digest-pinned name@sha256:<64 hex>, or repository + pullerImageDigest
+    pullerImageDigest: ""                 # optional sha256:<64 hex>; renders repository@digest
     runtimeImage: ""
+    runtimeImageDigest: ""                # optional sha256:<64 hex>; shared by custom-agent, Harness, and SandboxRun
     gatewayEndpoint: ""                   # Gateway endpoint for provider: Gateway profiles (empty fails closed)
   kagent:
     enabled: false
     harnessName: weftplane-default        # default Harness rendered into the release namespace
-    workerPool: { enabled: true, name: weftplane-workers, sandboxClass: gvisor }
+    workerPool: { enabled: true, name: weftplane-workers, sandboxClass: gvisor, workerImageDigest: "" }
     gatewayEndpoint: ""                   # Gateway endpoint for provider: Gateway profiles (empty fails closed)
 gatewayLease:
   enabled: false                          # §7.5 lease-refresh loop; requires external operator SPIFFE + Gateway CA Secrets
@@ -854,6 +856,14 @@ webhook:
   failurePolicy: Fail
   namespaceExclude: weftplane-system
   certValidityDays: 365
+networkPolicy:        # default-deny; egress/webhook ingress fail-closed, metrics/health ingress intentionally open to any source
+  enabled: true
+  allowEgressCIDRs: []          # strict <ip>/<prefix> list; [] renders no egress ipBlock rule; prefix-/0 entries need allowAnyEgress
+  allowAnyEgress: false         # boolean opt-in: 0.0.0.0/0 egress + catch-all entries (development only; string "true" fails)
+  apiserverIngressCIDRs: []     # strict <ip>/<prefix> list for webhook ingress; [] renders no apiserver ingress rule; prefix-/0 needs allowAnyApiserverIngress
+  allowAnyApiserverIngress: false  # boolean opt-in: 0.0.0.0/0 webhook ingress + catch-all entries (development only; string "true" fails)
+  registryPodPort: 5000
+  apiserverPodPorts: []         # e.g. [6443] on post-DNAT CNIs (Calico/Canal)
 watchNamespaces: [] # empty ⇒ cluster-scoped; set ⇒ namespaced RBAC only for these namespaces
 crdUpgrade:
   enabled: true     # pre-upgrade CRD schema-diff gate (§9.5)

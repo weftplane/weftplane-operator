@@ -8,10 +8,7 @@ gVisor tarballs fetched by atelet) ships with the prerequisite — proven in the
 kind spike: the same workerImage digest ran READY on kind with gvisor-default
 resolved (2026-11-18). */}}
 {{- if and .Values.adapters.kagent.enabled .Values.adapters.kagent.workerPool.enabled }}
-{{- $pin := "^\\S+@sha256:[a-f0-9]{64}$" }}
-{{- if not (regexMatch $pin (.Values.adapters.kagent.workerPool.workerImage | toString)) }}
-{{- fail "adapters.kagent.workerPool.workerImage must be digest-pinned name@sha256:<64 hex>" }}
-{{- end }}
+{{- $workerImage := include "weftplane-operator.imageRef" (dict "repository" .Values.adapters.kagent.workerPool.workerImage "digest" .Values.adapters.kagent.workerPool.workerImageDigest "requiresDigest" true "field" "adapters.kagent.workerPool.workerImage") }}
 {{- $class := .Values.adapters.kagent.workerPool.sandboxClass | toString }}
 {{- if not (has $class (list "gvisor" "microvm")) }}
 {{- fail (printf "adapters.kagent.workerPool.sandboxClass must be gvisor or microvm, got %q" $class) }}
@@ -37,7 +34,7 @@ metadata:
     kagent.dev/worker-pool-namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: {{ .Values.adapters.kagent.workerPool.replicas }}
-  workerImage: {{ .Values.adapters.kagent.workerPool.workerImage | quote }}
+  workerImage: {{ $workerImage | quote }}
   sandboxClasses:
     - name: {{ $class | quote }}
       configRef:

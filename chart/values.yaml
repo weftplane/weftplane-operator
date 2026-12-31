@@ -1,6 +1,10 @@
 image:
   repository: ghcr.io/weftplane/weftplane-operator
-  tag: ""            # defaults to v-prefixed .Chart.AppVersion
+  tag: ""            # defaults to v-prefixed .Chart.AppVersion; ignored when digest is set
+  # Optional digest pin (sha256:<64 hex>). When set, the Deployment and the
+  # crddiff hook render repository@digest (wins over tag); malformed fails the
+  # render. Empty keeps the tag behavior above.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -44,14 +48,23 @@ healthProbe:
   bindAddress: ":8081"
 
 # Adapters (§4.10, §5.3). Enabling custom-agent REQUIRES both images
-# digest-pinned as name@sha256:<64 hex> — the operator fail-fasts at startup
-# otherwise. kagent toggles the §7.1 split kagent ClusterRole and
-# renders the default WorkerPool + Harness the adapter points releases at.
+# digest-pinned (inline name@sha256:<64 hex> or repository + <image>Digest) —
+# the operator fail-fasts at startup otherwise. kagent toggles the §7.1 split
+# kagent ClusterRole and renders the default WorkerPool + Harness the adapter
+# points releases at.
 adapters:
   customAgent:
     enabled: false
+    # Each image may be given as an inline digest-pinned ref
+    # (name@sha256:<64 hex>) or as a repository plus an optional digest field.
+    # When <image>Digest is set (sha256:<64 hex>) the chart renders
+    # repository@digest (any tag on the repository is stripped); malformed
+    # digests fail the render. Empty digest keeps the inline pinned-ref
+    # requirement.
     pullerImage: ""
+    pullerImageDigest: ""
     runtimeImage: ""
+    runtimeImageDigest: ""
     # -- weftplane Gateway endpoint for provider: Gateway ModelProfiles
     # (§4.2, §5.3 rule 1). Empty is legal and fail-closes any Gateway profile
     # at render (ReasonProviderUnsupported); non-empty mounts the release's
@@ -83,6 +96,10 @@ adapters:
       # release). Required when enabled. gvisor workers need no KVM; microvm
       # does.
       workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor@sha256:ba3b63e1d307f7dc5e5191d586811c8736bd3f69ec6209f5f4ea061fed5ffeee
+      # Optional digest pin (sha256:<64 hex>); when set workerImage is the
+      # repository and the WorkerPool renders repository@digest (malformed
+      # fails the render). Empty keeps the inline pinned-ref requirement.
+      workerImageDigest: ""
       replicas: 1
       # -- Sandbox family (gvisor | microvm); must match the workerImage flavor.
       sandboxClass: gvisor
@@ -177,7 +194,7 @@ watchNamespaces: []
 # backstops (§12). Full platform installs must enable it —
 # failurePolicy=Fail is binding (§3.4).
 webhook:
-  enabled: false
+  enabled: false   # must be a boolean (a string "true" fails the render)
   port: 9443
   # Admission failurePolicy for the ValidatingWebhookConfiguration (rendered
   # as a regular chart resource since 1.0.2 — no hook). Fail is the binding
@@ -201,13 +218,43 @@ webhook:
 crdUpgrade:
   enabled: true
 
-# §7.5 default-deny for the operator pod. 0.0.0.0/0 is the permissive
-# development default; production installs should pin the real
-# apiserver/registry CIDRs.
+# §7.5 default-deny for the operator pod. Egress and webhook ingress are
+# fail-closed by default: the CIDR knobs are explicit lists defaulting to []
+# and the allowAny* opt-ins are booleans defaulting to false, so the default
+# render has no ipBlock egress rule and no apiserver webhook ingress rule.
+# Cluster DNS egress and a metrics/health-port ingress rule remain; that
+# ingress rule has no `from` selector and is intentionally open to any source
+# so kubelet probes (from node IPs) and Prometheus scrapes work — restrict it
+# externally with cluster-level policy when a narrower source set is needed
+# (this chart has no metrics-ingress CIDR knob). Production installs must pin
+# the real apiserver/registry/gateway CIDRs (or explicitly opt into any with
+# allowAnyEgress / allowAnyApiserverIngress for development).
 networkPolicy:
   enabled: true
-  allowEgressCIDR: 0.0.0.0/0
-  apiserverIngressCIDR: 0.0.0.0/0
+  # Destination CIDRs allowed for operator egress: kube-apiserver/registry/
+  # Gateway (TCP 443, 8443, 9443, plus registryPodPort when > 0) and any
+  # apiserverPodPorts below. One ipBlock rule per port set is rendered per
+  # CIDR. [] renders no egress ipBlock rule (fail-closed). Each entry must be
+  # a strict CIDR string <ip>/<prefix> (IPv4 octets 0-255, prefix 0-32; IPv6
+  # hex groups, prefix 0-128; no whitespace/zone); malformed entries fail the
+  # render. Catch-all entries (prefix /0 of either family, e.g. 0.0.0.0/0,
+  # ::/0) are rejected unless allowAnyEgress is true.
+  allowEgressCIDRs: []
+  # Boolean opt-in (string "true" fails the render) to render 0.0.0.0/0 as an
+  # egress destination and permit catch-all CIDR entries in allowEgressCIDRs
+  # (development only).
+  allowAnyEgress: false
+  # Source CIDRs allowed for webhook ingress (webhook.port) when
+  # webhook.enabled. [] renders no apiserver ingress rule (fail-closed: the
+  # webhook port stays unreachable). Same strict CIDR format as
+  # allowEgressCIDRs; malformed entries fail the render. Catch-all entries
+  # (prefix /0 of either family) are rejected unless
+  # allowAnyApiserverIngress is true.
+  apiserverIngressCIDRs: []
+  # Boolean opt-in (string "true" fails the render) to allow webhook ingress
+  # from any source (renders 0.0.0.0/0 and permits catch-all CIDR entries;
+  # development only). Ignored when webhook.enabled is false.
+  allowAnyApiserverIngress: false
   # Registry POD port allowed on egress: NetworkPolicies match POST-DNAT
   # destinations, so a pull from a ClusterIP Service whose backing pods serve
   # a non-443 port (weftplane-oci: 443 and 5000 both DNAT to pod :5000) is
@@ -218,9 +265,10 @@ networkPolicy:
   # Apiserver POD ports allowed on egress: NetworkPolicies match POST-DNAT
   # destinations, so a CNI that DNATs the kube-apiserver Service (:443) to
   # the node/pod port (:6443 — Calico/Canal) drops leader-election and watch
-  # traffic under an allow-443-only policy. [6443] covers those CNIs; [] omits
-  # the rules for CNIs that preserve destination port 443. On post-DNAT CNIs
-  # allowEgressCIDR must cover the node/pod destination IPs, not just the
-  # Service VIP, for these rules to match. Each port must be an integer 1..65535
-  # (render-time validated).
-  apiserverPodPorts: [6443]
+  # traffic under an allow-443-only policy. Default [] is fail-closed (no
+  # apiserver pod-port rule); set [6443] for those CNIs, or leave [] for CNIs
+  # that preserve destination port 443. Rules render only when at least one
+  # egress destination exists (allowEgressCIDRs non-empty or
+  # allowAnyEgress=true). Each port must be an integer 1..65535 (render-time
+  # validated).
+  apiserverPodPorts: []
